@@ -143,6 +143,98 @@ def lo_hz(run, lo_mhz=None):
     return LO_MHZ_DEFAULT * 1e6
 
 
+# --------------------------------------------------------------------------- #
+#  scan parameters
+# --------------------------------------------------------------------------- #
+# FeedbackWithRFSoCTTLScans.SCAN_PARAMS (feedback_experiments_rfsoc_ttl.py):
+# what a scan can sweep, with the units its GUI shows
+SCAN_PARAMS = {"P_load": "dBm", "P_detect": "dBm", "Ex": "V/mm", "Ey": "V/mm",
+               "Ez": "V/mm", "U2": "V/mm²"}
+_SCANNED_CACHE = {}
+
+
+def _expid_args(h5):
+    import h5py
+    import json
+    with h5py.File(h5, "r") as f:
+        return json.loads(f["expid"][()]).get("arguments", {})
+
+
+def _scanned_names(parent, child_args):
+    """which parameters scan RID ``parent`` actually swept.
+
+    The scan's own .h5 says so (its ``<name>_scans`` arguments that are not
+    ``NoScan`` — any of them, not just the ones in :data:`SCAN_PARAMS`, which
+    only supplies the units), but it is only written when the scan ENDS. While it is still
+    running, the point jobs already on disk stand in: whatever differs between
+    the siblings carrying the same ``scan_parent_rid`` was scanned. With a
+    single sibling nothing can differ yet, and every parameter is shown."""
+    import glob
+    parent = int(parent)
+    if parent in _SCANNED_CACHE:
+        return _SCANNED_CACHE[parent]
+    try:
+        a = _expid_args(C._find_h5(parent))
+        names = [k[:-len("_scans")] for k, v in a.items()
+                 if k.endswith("_scans") and isinstance(v, dict)
+                 and v.get("ty", "NoScan") != "NoScan"]
+        _SCANNED_CACHE[parent] = names
+        return names
+    except (FileNotFoundError, OSError, KeyError, ValueError):
+        pass
+    sibs = []
+    for p in (parent // 1000, parent // 1000 + 1):     # point RIDs follow the scan's
+        for h5 in glob.glob(f"{C.RESULTS_ROOT}/**/{p:06d}???-*.h5", recursive=True):
+            try:
+                a = _expid_args(h5)
+            except (OSError, KeyError, ValueError):
+                continue
+            if a.get("scan_parent_rid") == parent:
+                sibs.append(a)
+    names = [k for k in SCAN_PARAMS
+             if len({repr(s.get(k)) for s in sibs}) > 1]
+    if not names:
+        names = [k for k in SCAN_PARAMS if k in child_args]
+    return names                    # not cached: more points may still arrive
+
+
+def scan_params(run):
+    """``{name: value}`` of the parameters a scan set for this run, in scan
+    order; empty when the run is not a point of a ``...Scans`` experiment."""
+    run = _as_run(run)
+    a = run.get("args") or {}
+    parent = a.get("scan_parent_rid")
+    if parent is None:
+        return {}
+    return {k: a[k] for k in _scanned_names(parent, a) if k in a}
+
+
+def scan_label(run):
+    """``"P_load=6 dBm, Ex=1.2 V/mm"`` for a scan point, ``""`` otherwise."""
+    return ", ".join(f"{k}={float(v):g} {SCAN_PARAMS.get(k, '')}".rstrip()
+                     for k, v in scan_params(run).items())
+
+
+def _label_scans(specs, label_scan):
+    """put the scanned values on the figure: ONE scanned run -> the returned
+    line for under the title; several -> each run's own label, so every panel
+    title / legend entry names its own point. Background runs are left alone."""
+    if not label_scan:
+        return ""
+    sig = [sp for sp in specs if not sp["noise"]]
+    labs = {id(sp): scan_label(sp["run"]) for sp in sig}
+    if len({sp["rid"] for sp in sig}) == 1:
+        return labs[id(sig[0])] if sig else ""
+    for sp in sig:
+        if labs[id(sp)]:
+            sp["label"] = f"{sp['label']} ({labs[id(sp)]})"
+    return ""
+
+
+def _with_scan(title, line):
+    return f"{title}\n{line}" if line else title
+
+
 def _cli_tlim(vals):
     """``--tlim`` -> what the API wants: a flat list of numbers is one window
     when it is a pair, and several windows when it is several pairs."""
@@ -520,6 +612,25 @@ def drive_windows(run, m=None, f_drive_mhz=None, lo=None, sideband=+1,
     return out
 
 
+def _drive_spans(run, m, mode, f_drive_mhz=None, lo=None, sideband=+1,
+                 time_unit="us", kw=None):
+    """drive-ON spans of one capture for an overlay, in ``time_unit``; ``None``
+    (with a message) when they cannot be found, so the plot still draws."""
+    try:
+        if mode == "programmed":
+            return windows_from_pulse(run, phase="on", time_unit=time_unit)
+        # thresh 0.25, not drive_windows' 0.5: when the on-level steps down
+        # inside a record (RID 11526 drops ~4 dB at 23 ms) the 0.5 cut sits
+        # just under the lower level and chops those bursts apart
+        kw = {"thresh": 0.25, "f_drive_mhz": f_drive_mhz, "lo": lo,
+              "sideband": sideband, **(kw or {})}
+        return drive_windows(run, m, phase="on", time_unit=time_unit, **kw)
+    except (ValueError, KeyError, FileNotFoundError) as e:
+        print(f"[band] RID {run.get('rid', '?')} {m.get('npz', '?')}: "
+              f"no drive overlay — {e}")
+        return None
+
+
 def _events(run, events=None):
     return C._select_events(run, events)
 
@@ -865,6 +976,39 @@ def _db(p, db_ref=1.0, dbm_offset=0.0):
                 + _offset(dbm_offset))
 
 
+def _legend_below(ax, h, l, fontsize, grow=True):
+    """legend centred under ``ax`` that does not eat into the plot.
+
+    Under constrained layout a legend outside the axes is paid for by the
+    axes: every extra row, or a row wider than the figure, shrinks the plot.
+    Here the columns are cut until the legend fits the figure width, and —
+    when ``grow`` (the figure is ours to resize) — the figure is made taller
+    by exactly the height the axes lost, so the plot keeps its size."""
+    fig = ax.figure
+    eng = fig.get_layout_engine()
+    W, H = fig.get_size_inches()
+    if eng is not None:
+        eng.execute(fig)
+    h0 = ax.get_position().height * H
+    r = fig.canvas.get_renderer()
+    for ncol in range(min(3, len(h)), 0, -1):
+        leg = ax.legend(h, l, loc="upper center", bbox_to_anchor=(0.5, -0.16),
+                        ncol=ncol, frameon=False, fontsize=fontsize)
+        if ncol == 1 or leg.get_window_extent(r).width <= 0.98 * W * fig.dpi:
+            break
+    if grow and eng is not None:
+        # the legend's offset is in axes fractions, so growing the axes moves
+        # it too — a few passes settle it
+        for _ in range(4):
+            eng.execute(fig)
+            H = fig.get_size_inches()[1]
+            lost = h0 - ax.get_position().height * H
+            if lost <= 0.01:
+                break
+            fig.set_size_inches(W, H + lost)
+    return leg
+
+
 def _crop(f, p, center, span):
     if span is None:
         return f, p
@@ -889,6 +1033,7 @@ def _noise_alpha(noise_alpha, noise_on_top):
 
 NOISE_COLOR = "k"          # the background (noise) curve: black, in the back
 NOISE_BAND_COLOR = "0.45"  # grey spread band around an averaged background
+DRIVE_COLOR = "tab:green"  # drive-ON spans shaded behind the in-band trace
 
 
 def _is_grey(c):
@@ -937,8 +1082,10 @@ def plot_rf_spectrum(runs, noise=None, events=None, lo_mhz=None, rbw_khz=10.0,
                      ylim=None, lw=1.2, big_font=True, cmap=None,
                      color_by="auto", noise_color=NOISE_COLOR, noise_lw=None,
                      noise_alpha=None, noise_on_top=False, noise_average=True,
-                     noise_stat="mean", noise_events=None, ax=None,
-                     legend_loc="best", title=None, return_data=False):
+                     noise_stat="mean", noise_events=None, zoom_mhz=None,
+                     zoom_khz=None, zoom_mode="panel", ax=None,
+                     legend_loc="best", title=None, label_scan=False,
+                     return_data=False):
     """RF spectrum of the DDR4 captures — every event overlaid on one axes.
 
     ``runs``/``noise``/``events`` work exactly as in
@@ -982,10 +1129,21 @@ def plot_rf_spectrum(runs, noise=None, events=None, lo_mhz=None, rbw_khz=10.0,
     for the signal runs). ``noise_average=False`` goes back to one trace per
     background capture. ``noise_color`` (default black, :data:`NOISE_COLOR`),
     ``noise_lw``, ``noise_alpha`` and ``noise_on_top`` control how loud it is
-    and whether it sits behind or in front of the signal."""
+    and whether it sits behind or in front of the signal.
+
+    ``zoom_mhz`` adds a close-up of the spectrum around one RF frequency (or a
+    list of them), ``zoom_khz`` wide (one width for all, or one per zoom;
+    default 40 × the RBW). The full spectrum stays as it is, the zoomed
+    window is shaded and numbered on it (Z1, Z2, …), and each close-up is
+    drawn with x as the offset from its centre in kHz, y autoscaled to what
+    it shows. The close-ups use the uncropped spectrum, so they may lie
+    outside ``span_mhz``. ``zoom_mode="panel"`` (default) puts them in a
+    column right of the spectrum; ``"inset"`` draws them inside the spectrum
+    axes (also what happens when you pass your own ``ax``)."""
     import matplotlib.pyplot as plt
     specs = C._norm_run_specs(runs, noise=noise, events=events)
     _resolve_events(specs, noise_events)
+    scan_line = _label_scans(specs, label_scan)
     if not specs:
         print("no DDR4 capture matches")
         return
@@ -1004,22 +1162,42 @@ def plot_rf_spectrum(runs, noise=None, events=None, lo_mhz=None, rbw_khz=10.0,
         if sp["noise"]:
             sp["colors"] = _bg_colors(noise_color, max(1, len(sp["ev"])))
 
+    zooms = _zoom_windows(zoom_mhz, zoom_khz, rbw_khz)
     out, rbw_got, nseg = [], None, None
     with C._rc(big_font=big_font):
-        if ax is None:
+        zaxes = []
+        own_fig = ax is None
+        if ax is None and zooms and zoom_mode == "panel":
+            fig = plt.figure(constrained_layout=True,
+                             figsize=figsize or (15.0, max(5.8, 3.2 * len(zooms))))
+            gs = fig.add_gridspec(len(zooms), 2, width_ratios=(2.3, 1))
+            ax = fig.add_subplot(gs[:, 0])
+            zaxes = [fig.add_subplot(gs[i, 1]) for i in range(len(zooms))]
+        elif ax is None:
             fig, ax = plt.subplots(constrained_layout=True,
                                    figsize=figsize or (10.5, 5.8))
+        inset = bool(zooms) and not zaxes
+        if inset:                              # side by side, top right
+            w, gap = min(0.36, 0.9 / len(zooms) - 0.02), 0.02
+            zaxes = [ax.inset_axes([0.99 - (len(zooms) - i) * (w + gap) + gap,
+                                    0.56, w, 0.40])
+                     for i in range(len(zooms))]
         crop = (None if center_mhz is None else center_mhz * 1e6,
                 None if span_mhz is None else span_mhz * 1e6)
 
         def _draw(f, p, lab, col, bg, f0, ev=None, rid=None):
+            sty = dict(color=col, lw=(noise_lw or lw * 1.35) if bg else lw,
+                       ls=(0, (5, 2.5)) if bg else "-",
+                       alpha=_noise_alpha(noise_alpha, noise_on_top) if bg else 1.0,
+                       zorder=(3.4 if noise_on_top else 1.8) if bg else 2.5)
+            for za, (zc, zw) in zip(zaxes, zooms):
+                # one RBW bin of margin so the trace reaches the panel edges
+                k = np.abs(f - zc) <= zw / 2 + (rbw_got or 0)
+                if k.any():
+                    za.plot((f[k] - zc) / 1e3, _db(p[k], db_ref, dbm_offset),
+                            **sty)
             f, p = _crop(f, p, f0 if crop[0] is None else crop[0], crop[1])
-            ax.plot(f / 1e6, _db(p, db_ref, dbm_offset), color=col,
-                    lw=(noise_lw or lw * 1.35) if bg else lw,
-                    ls=(0, (5, 2.5)) if bg else "-",
-                    alpha=_noise_alpha(noise_alpha, noise_on_top) if bg else 1.0,
-                    zorder=(3.4 if noise_on_top else 1.8) if bg else 2.5,
-                    label=lab)
+            ax.plot(f / 1e6, _db(p, db_ref, dbm_offset), label=lab, **sty)
             out.append({"rid": rid, "event": ev, "label": lab, "color": col,
                         "noise": bg, "f": f, "p": p, "rbw": rbw_got, "lo": f0})
 
@@ -1069,11 +1247,35 @@ def plot_rf_spectrum(runs, noise=None, events=None, lo_mhz=None, rbw_khz=10.0,
             for fx in band_mhz:
                 ax.axvline(fx, color="0.35", lw=1.0, ls=(0, (4, 3)), alpha=.75,
                            zorder=0.6)
+        for i, (za, (zc, zw)) in enumerate(zip(zaxes, zooms), 1):
+            ax.axvspan((zc - zw / 2) / 1e6, (zc + zw / 2) / 1e6, color="C1",
+                       alpha=.18, lw=0, zorder=0.4)
+            ax.axvline(zc / 1e6, color="C1", lw=.8, alpha=.6, zorder=0.4)
+            ax.annotate(f"Z{i}", (zc / 1e6, 1), xycoords=("data", "axes fraction"),
+                        xytext=(0, -3), textcoords="offset points",
+                        ha="center", va="top", fontsize=10, color="C1",
+                        annotation_clip=True)
+            if band_mhz is not None:           # the band, as seen in the zoom
+                za.axvspan((band_mhz[0] * 1e6 - zc) / 1e3,
+                           (band_mhz[1] * 1e6 - zc) / 1e3, color="0.45",
+                           alpha=.12, lw=0, zorder=0.5)
+            za.set_xlim(-zw / 2e3, zw / 2e3)
+            za.grid(alpha=.3)
+            # the inset sits on top of the traces: keep its text small
+            fz = 9 if inset else None
+            if fz:
+                za.tick_params(labelsize=8)
+            za.set_title(f"Z{i}: {zc/1e6:.4f} MHz", fontsize=fz)
+            za.set_xlabel(f"f − {zc/1e6:.4f} MHz [kHz]", fontsize=fz)
+            if not inset:
+                za.set_ylabel("dBm" if dbm else "dB", fontsize=fz)
+            else:
+                za.set_facecolor("white")
+                za.set_zorder(5)
         h, l = ax.get_legend_handles_labels()
         fs_leg = max(9, plt.rcParams["legend.fontsize"] - 1)
         if legend_loc == "best":
-            ax.legend(h, l, loc="upper center", bbox_to_anchor=(0.5, -0.16),
-                      ncol=min(3, len(h)), frameon=False, fontsize=fs_leg)
+            _legend_below(ax, h, l, fs_leg, grow=own_fig)
         else:
             ax.legend(h, l, loc=legend_loc, fontsize=fs_leg, framealpha=.9)
         lo_show = out[0]["lo"] / 1e6
@@ -1082,7 +1284,7 @@ def plot_rf_spectrum(runs, noise=None, events=None, lo_mhz=None, rbw_khz=10.0,
                      f"{rbw_got/1e3:.2f} kHz, {nseg} avg"
                      + (f", span {span_mhz:g} MHz" if span_mhz else ""))
         import textwrap
-        ax.set_title(textwrap.fill(title, 78))
+        ax.set_title(_with_scan(textwrap.fill(title, 78), scan_line))
         ax.set_xlabel("RF frequency [MHz]")
         ax.set_ylabel("Normalized Power Spectrum (dBm)" if dbm else
                       "power in RBW [dB re 1 count]")
@@ -1098,7 +1300,24 @@ def plot_rf_spectrum(runs, noise=None, events=None, lo_mhz=None, rbw_khz=10.0,
         #                    fontsize=8.5, color="0.45", va="bottom", ha="left")
         if ylim is not None:
             ax.set_ylim(*ylim)
-    return (ax, {"spectra": out, "rbw": rbw_got, "nseg": nseg}) if return_data else ax
+    return (ax, {"spectra": out, "rbw": rbw_got, "nseg": nseg,
+                 "zoom_axes": zaxes}) if return_data else ax
+
+
+def _zoom_windows(zoom_mhz, zoom_khz, rbw_khz):
+    """``[(centre_hz, width_hz), ...]`` for :func:`plot_rf_spectrum`'s
+    ``zoom_mhz``/``zoom_khz``; the width defaults to 40 RBW bins."""
+    if zoom_mhz is None:
+        return []
+    cs = list(np.atleast_1d(np.asarray(zoom_mhz, float)))
+    ws = list(np.atleast_1d(np.asarray(40 * rbw_khz if zoom_khz is None
+                                       else zoom_khz, float)))
+    if len(ws) == 1:
+        ws = ws * len(cs)
+    if len(ws) != len(cs):
+        raise ValueError(f"zoom_khz: {len(ws)} widths for {len(cs)} zoom centres")
+    return [(c * 1e6, w * 1e3) for c, w in zip(cs, ws)]
+
 
 def _reduce_f(f, P, nf_max, how="max"):
     """block-reduce the frequency axis for display.
@@ -1124,8 +1343,9 @@ def plot_spectrogram(runs, events=None, noise=None, lo_mhz=None, rbw_khz=50.0,
                      tlim=None, time_unit="ms", relative="none", db_ref=1.0,
                      dbm_offset=None, dbm=True, cmap=None, vmin=None, vmax=None,
                      clip=(1.0, 99.9), nf_max=None, nf_reduce="max",
+                     xlim=None, ylim=None, clim_zoom=False,
                      pulse=False, figsize=None, big_font=True, sharec=True,
-                     title=None, ax=None, return_data=False):
+                     title=None, label_scan=False, ax=None, return_data=False):
     """Spectrum vs time as a heatmap — one panel per capture.
 
     x is time in the capture, y is RF frequency and the colour is the power in
@@ -1163,16 +1383,36 @@ def plot_spectrogram(runs, events=None, noise=None, lo_mhz=None, rbw_khz=50.0,
     leaves the noise near white and saturates anything that really moved.
     ``vmin``/``vmax`` override, ``sharec=False`` gives each panel its own.
 
+    ``xlim=(t0, t1)`` (in ``time_unit``) and ``ylim=(f0, f1)`` (in MHz) zoom
+    the VIEW: they crop what is shown and leave the measurement alone — same
+    record, same frame grid, same RBW, same FFTs, and the colour scale is
+    still taken from the whole panel, not from the corner being looked at.
+    Reach for them rather than narrowing ``tlim``/``span_mhz``/``center_mhz``,
+    which re-make the heatmap: different frames, different bins, a different
+    picture that no longer lines up with the one it came from. The one thing a
+    ``ylim`` zoom does change is the display row-reduction below, which
+    follows the zoom so the band stays resolved; on an absolute map that can
+    nudge the percentile colour limits a dB or two, so pin them with
+    ``vmin``/``vmax`` (or fix ``nf_max=``) when the two figures have to carry
+    the identical scale. ``clim_zoom=True`` goes the other way and rescales
+    the colours to the visible cells only — what you want when the zoom sits
+    on a quiet corner that the full-panel scale paints flat, and not
+    comparable to the unzoomed figure any more.
+
     Above ``nf_max`` frequency bins the display is block-reduced by peak
     detect (``nf_reduce="mean"`` to average instead) — the title says by how
     much. ``nf_max=None`` (the default) sets it to about one row per PIXEL of
     the panel, which is what keeps a one-bin line visible on a full-span plot:
     reduce less than that and the line is drawn a fifth of a pixel high and
     antialiases into the background, present in the array and invisible on the
-    page. The returned data is always the full-resolution array."""
+    page. With a ``ylim`` zoom the automatic budget is scaled up by the zoom
+    factor, so the visible band is drawn at the resolution the pixels can
+    actually show; ``nf_max=`` fixes it by hand. The returned data is always
+    the full-resolution array."""
     import matplotlib.pyplot as plt
     specs = C._norm_run_specs(runs, noise=noise, events=events)
     _resolve_events(specs)
+    scan_line = _label_scans(specs, label_scan)
     if not specs:
         print("no DDR4 capture matches")
         return
@@ -1210,6 +1450,16 @@ def plot_spectrogram(runs, events=None, noise=None, lo_mhz=None, rbw_khz=50.0,
     if nf_max is None:
         nf_max = int(np.clip(fsz[1] / n * plt.rcParams["figure.dpi"] * 0.78,
                              120, 2000))
+        # a ylim zoom still DRAWS every row — it just crops the view — so the
+        # pixel budget above would buy detail inside the band only in
+        # proportion to the slice of the panel it covers. Spend it on what is
+        # visible instead: same data in, more rows where they can be seen.
+        if ylim is not None:
+            full = ((out[0]["f"][-1] - out[0]["f"][0]) / 1e6
+                    if span_mhz is None else float(span_mhz))
+            vis = abs(float(ylim[1]) - float(ylim[0]))
+            if 0 < vis < full:
+                nf_max = int(min(nf_max * full / vis, 8000))
 
     # crop -> reduce -> to dB, in that order: cropping first is what makes the
     # reduction unnecessary on a zoomed plot, and reducing before the dB keeps
@@ -1247,9 +1497,30 @@ def plot_spectrogram(runs, events=None, noise=None, lo_mhz=None, rbw_khz=50.0,
         a = max(6.0 * sig, 1.0)
         return -a, a
 
-    if sharec:
-        lim = _clim(np.concatenate([o["D"].ravel() for o in out]))
     ts = C._unit_scale("s", time_unit)
+
+    def _cdata(o):
+        """the cells one panel's colour scale is taken from.
+
+        The whole panel by default — that is what keeps a zoomed figure on the
+        same scale as the unzoomed one, so a colour still means the same level
+        in both. ``clim_zoom`` narrows it to the cells the zoom shows."""
+        D = o["D"]
+        if not clim_zoom:
+            return D.ravel()
+        if xlim is not None:
+            k = ((o["t"] * ts >= min(xlim)) & (o["t"] * ts <= max(xlim)))
+            if k.any():
+                D = D[k]
+        if ylim is not None:
+            k = ((o["f_plot"] / 1e6 >= min(ylim))
+                 & (o["f_plot"] / 1e6 <= max(ylim)))
+            if k.any():
+                D = D[:, k]
+        return D.ravel()
+
+    if sharec:
+        lim = _clim(np.concatenate([_cdata(o) for o in out]))
     with C._rc(big_font=big_font):
         if ax is None:
             fig, axs = plt.subplots(n, 1, sharex=True, sharey=True,
@@ -1261,7 +1532,7 @@ def plot_spectrogram(runs, events=None, noise=None, lo_mhz=None, rbw_khz=50.0,
         im = None
         for a, o in zip(axs, out):
             if not sharec:
-                lim = _clim(o["D"].ravel())
+                lim = _clim(_cdata(o))
             im = a.pcolormesh(o["t"] * ts, o["f_plot"] / 1e6, o["D"].T,
                               cmap=cmap, shading="auto", rasterized=True,
                               vmin=lim[0] if vmin is None else vmin,
@@ -1302,6 +1573,12 @@ def plot_spectrogram(runs, events=None, noise=None, lo_mhz=None, rbw_khz=50.0,
                            lw=3.5, solid_capstyle="butt", clip_on=False,
                            zorder=5)
                 a.set_xlim(*xl)
+            # last, so it wins over the pulse overlay pinning the x axis back
+            # to the data above
+            if xlim is not None:
+                a.set_xlim(*xlim)
+            if ylim is not None:
+                a.set_ylim(*ylim)
         axs[-1].set_xlabel(f"time in capture [{C._TIME_UNIT_LABEL[time_unit]}]")
         unit = ("dB re its own " + rel if rel != "none"
                 else ("dBm" if dbm else "dB re 1 count"))
@@ -1312,9 +1589,15 @@ def plot_spectrogram(runs, events=None, noise=None, lo_mhz=None, rbw_khz=50.0,
                      + (f", {out[0]['nseg']} avg/frame" if out[0]["nseg"] > 1 else "")
                      + (f", {kred}-bin peak detect" if kred > 1 and
                         nf_reduce == "max" else
-                        f", {kred}-bin mean" if kred > 1 else ""))
+                        f", {kred}-bin mean" if kred > 1 else "")
+                     + (f" — zoom {xlim[0]:g}-{xlim[1]:g} "
+                        f"{C._TIME_UNIT_LABEL[time_unit]}" if xlim is not None else "")
+                     + (f"{',' if xlim is not None else ' — zoom'} "
+                        f"{ylim[0]:g}-{ylim[1]:g} MHz" if ylim is not None else "")
+                     + (", colour scaled to the zoom" if clim_zoom
+                        and (xlim is not None or ylim is not None) else ""))
         import textwrap
-        fig.suptitle(textwrap.fill(title, 78))
+        fig.suptitle(_with_scan(textwrap.fill(title, 78), scan_line))
     return (axs, out) if return_data else axs
 
 
@@ -1351,7 +1634,7 @@ def plot_spectra_vs_time(runs, events=None, noise=None, lo_mhz=None,
                          cmap_range=(0.06, 0.88), offset_db=0.0,
                          lw=0.9, alpha=0.9, nf_max=4000, nf_reduce="max",
                          figsize=None, big_font=True, ylim=None, title=None,
-                         ax=None, return_data=False):
+                         label_scan=False, ax=None, return_data=False):
     """Every frame's spectrum as its own curve, coloured by when it was taken.
 
     The same data as :func:`plot_spectrogram`, read the other way round: the
@@ -1382,6 +1665,7 @@ def plot_spectra_vs_time(runs, events=None, noise=None, lo_mhz=None,
     from matplotlib.collections import LineCollection
     specs = C._norm_run_specs(runs, noise=noise, events=events)
     _resolve_events(specs)
+    scan_line = _label_scans(specs, label_scan)
     if not specs:
         print("no DDR4 capture matches")
         return
@@ -1483,7 +1767,7 @@ def plot_spectra_vs_time(runs, events=None, noise=None, lo_mhz=None,
                      + (f", drive {phase.upper()} only" if phase else "")
                      + (f", offset {offset_db:g} dB/curve" if offset_db else ""))
         import textwrap
-        fig.suptitle(textwrap.fill(title, 78))
+        fig.suptitle(_with_scan(textwrap.fill(title, 78), scan_line))
     return (axs, out) if return_data else axs
 
 
@@ -1555,13 +1839,15 @@ def band_filter(z, fs, band_hz, lo=0.0, sideband=+1, taper_frac=0.05,
 def plot_band_filtered(runs, band_mhz, noise=None, events=None, lo_mhz=None,
                        sideband=+1, taper_frac=0.05, tlim=None, time_unit="ms",
                        n_points=4000, decimation=None, envelope=True, db=False,
-                       db_ref=1.0, dbm_offset=None, dbm=True, show_raw=False,
-                       split=True, figsize=None, ylim=None, lw=1.2,
-                       big_font=True, cmap=None, color_by="auto",
+                       power=False, db_ref=1.0, dbm_offset=None, dbm=True,
+                       show_raw=False,
+                       split=True, figsize=None, ylim=None, autoscale=False,
+                       lw=1.2, big_font=True, cmap=None, color_by="auto",
                        noise_color=NOISE_COLOR, noise_lw=None, noise_alpha=None,
                        noise_on_top=False, noise_average=True,
                        noise_stat="mean", noise_events=None,
-                       ax=None, legend_loc="best", title=None,
+                       show_drive=False, drive_mhz=None, drive_kw=None,
+                       ax=None, legend_loc="best", title=None, label_scan=False,
                        return_data=False):
     """Keep only ``band_mhz=(f1, f2)`` of the RF spectrum, transform back, and
     plot the time-domain magnitude ``|v(t)|`` of what is left.
@@ -1592,10 +1878,36 @@ def plot_band_filtered(runs, band_mhz, noise=None, events=None, lo_mhz=None,
 
     Display sampling (``n_points``/``decimation``/``envelope``) works as in the
     other DDR4 plots: the filtered magnitude is binned to a min–max envelope
-    with the mean drawn on top, so a 55 M-sample record renders honestly."""
+    with the mean drawn on top, so a 55 M-sample record renders honestly.
+    By default the y axis takes in the whole envelope, whose spikes can flatten
+    the mean curve; ``autoscale=True`` scales every panel's y axis to its own
+    mean curve(s) — the signal's and the background's — and lets the envelope
+    run off the edges. An explicit ``ylim`` still wins.
+
+    ``show_drive`` shades the drive-ON spans behind every signal panel, so an
+    in-band burst can be read against when the drive was actually on:
+    ``True``/``"measured"`` finds them in each capture with
+    :func:`drive_windows` (at ``drive_mhz``, default the run's ``pulse_freq``,
+    with this call's ``lo_mhz``/``sideband``; ``drive_kw`` passes anything else
+    on, e.g. ``{"step_us": 2, "quiet": True}``), ``"programmed"`` draws the
+    spans the config asked for (:func:`windows_from_pulse`). The spans are
+    returned per trace as ``"drive_on"``, in ``time_unit``.
+
+    ``power=True`` plots the in-band POWER ``|v(t)|²`` [counts²] instead of
+    the voltage magnitude (:func:`plot_band_power` is the shortcut). Each
+    display bin then shows the mean power over its samples — not the square of
+    the mean ``|v|`` — and the background reference is averaged in power too,
+    so the curve is the actual power level. With ``db=True`` it is
+    ``10·log10|v|²`` in dBm on the same scale as :func:`plot_rf_spectrum`: a
+    pure tone reads the same level here as its peak there. The traces then
+    also carry ``"power_mean"`` and ``"power_peak"`` (counts²)."""
     import matplotlib.pyplot as plt
+    drive_mode = (None if not show_drive else
+                  "programmed" if str(show_drive).lower().startswith("prog")
+                  else "measured")
     specs = C._norm_run_specs(runs, noise=noise, events=events)
     _resolve_events(specs, noise_events, what="band")
+    scan_line = _label_scans(specs, label_scan)
     if not specs:
         print("no DDR4 capture matches")
         return
@@ -1622,8 +1934,10 @@ def plot_band_filtered(runs, band_mhz, noise=None, events=None, lo_mhz=None,
         if not db:
             return np.asarray(a)
         with np.errstate(divide="ignore", invalid="ignore"):
-            return (20 * np.log10(np.where(np.asarray(a) > 0, a, np.nan) / db_ref)
-                    + _offset(dbm_offset))      # |v|^2 scales like the spectrum
+            a = np.where(np.asarray(a) > 0, a, np.nan)
+            # |v|^2 scales like the spectrum: 20 log|v| == 10 log|v|^2
+            return ((10 * np.log10(a / db_ref ** 2) if power
+                     else 20 * np.log10(a / db_ref)) + _offset(dbm_offset))
 
     s_to_disp = 1e6 * C._unit_scale("us", time_unit)     # seconds -> display unit
     band_hz = (float(band_mhz[0]) * 1e6, float(band_mhz[1]) * 1e6)
@@ -1649,13 +1963,18 @@ def plot_band_filtered(runs, band_mhz, noise=None, events=None, lo_mhz=None,
             for z, t0 in zip(zs, t0s):
                 if show_raw and not ref_only:   # bin it first, then free the copy
                     raw = np.abs(z)
+                    if power:
+                        raw *= raw
                     rawp.append(_envelope_fs(raw, fs, t0, npw, step=decimation))
                     del raw
                 y = np.abs(band_filter(z, fs, band_hz, lo=f0, sideband=sideband,
                                        taper_frac=taper_frac, overwrite=True))
+                if power:
+                    y *= y                      # |v|^2, binned as power
                 e = _envelope_fs(y, fs, t0, npw, step=decimation)
                 tp.append(e[0]); lop.append(e[1]); hip.append(e[2]); mp.append(e[3])
-                ssq += float(np.sum(y.astype(np.float64) ** 2))
+                ssq += (float(np.sum(y, dtype=np.float64)) if power
+                        else float(np.sum(y.astype(np.float64) ** 2)))
                 nsamp += y.size
                 peak = max(peak, float(y.max()))
                 del y
@@ -1672,13 +1991,20 @@ def plot_band_filtered(runs, band_mhz, noise=None, events=None, lo_mhz=None,
                 bg_stack.append(mean if len(tb) == len(bg_t)
                                 else np.interp(bg_t, tb, mean))
                 continue
+            drive_on = None
+            if drive_mode and not sp["noise"]:
+                drive_on = _drive_spans(sp["run"], m, drive_mode, drive_mhz,
+                                        lo_mhz, sideband, time_unit, drive_kw)
             traces.append({"rid": sp["rid"], "event": C._event_number(m["npz"]),
+                           "drive_on": drive_on,
                            "label": f"{sp['label']} · {C._event_label(m['npz'])}"
                                     + (" [bg]" if sp["noise"] else ""),
                            "color": col, "noise": sp["noise"],
                            "t": tb * s_to_disp, "lo": lo_e, "hi": hi_e,
                            "mean": mean, "rms": float(np.sqrt(ssq / nsamp)),
-                           "peak": peak,
+                           "peak": float(np.sqrt(peak)) if power else peak,
+                           "power_mean": ssq / nsamp,
+                           "power_peak": peak if power else peak ** 2,
                            "raw": None if rawb is None
                                   else (rawb[0] * s_to_disp, rawb[3], rawb[2])})
 
@@ -1700,8 +2026,16 @@ def plot_band_filtered(runs, band_mhz, noise=None, events=None, lo_mhz=None,
                        "color": noise_color, "noise": True, "t": bgref["t"],
                        "lo": bgref["y"] - bgref["sd"],
                        "hi": bgref["y"] + bgref["sd"], "mean": bgref["y"],
-                       "rms": float(np.sqrt(np.nanmean(bgref["y"] ** 2))),
-                       "peak": float(np.nanmax(bgref["y"])), "raw": None})
+                       "rms": float(np.sqrt(np.nanmean(bgref["y"]) if power
+                                            else np.nanmean(bgref["y"] ** 2))),
+                       "peak": float(np.sqrt(np.nanmax(bgref["y"])) if power
+                                     else np.nanmax(bgref["y"])),
+                       "power_mean": float(np.nanmean(bgref["y"]) if power
+                                           else np.nanmean(bgref["y"] ** 2)),
+                       "power_peak": float(np.nanmax(bgref["y"]) if power
+                                           else np.nanmax(bgref["y"]) ** 2),
+                       "raw": None,
+                       "drive_on": None})
         bgref = None
 
     n = len(traces)
@@ -1720,7 +2054,23 @@ def plot_band_filtered(runs, band_mhz, noise=None, events=None, lo_mhz=None,
             axes = [a0] * n
         one = len({id(a) for a in axes}) == 1
         raw_ax = []
+        drive_drawn = set()
+        means = {}                    # id(axes) -> (axes, [mean curves drawn])
         for i, (a, tr) in enumerate(zip(axes, traces)):
+            if tr["drive_on"] and id(a) not in drive_drawn:
+                # behind everything, and clipped to the trace so a train that
+                # outlasts a tlim slice does not stretch the x axis
+                drive_drawn.add(id(a))
+                t0, t1 = np.nanmin(tr["t"]), np.nanmax(tr["t"])
+                first = True
+                for u, v in tr["drive_on"]:
+                    if v < t0 or u > t1:
+                        continue
+                    a.axvspan(max(u, t0), min(v, t1), color=DRIVE_COLOR,
+                              alpha=.16, lw=0, zorder=0.5,
+                              label=(f"drive on ({drive_mode})"
+                                     if first and len(drive_drawn) == 1 else None))
+                    first = False
             if bgref is not None and (i == 0 or not one):
                 # the SAME reference in every panel, drawn first so the signal
                 # sits on top of it: a background that changes from panel to
@@ -1732,6 +2082,7 @@ def plot_band_filtered(runs, band_mhz, noise=None, events=None, lo_mhz=None,
                                color=NOISE_BAND_COLOR,
                                alpha=.18 if noise_on_top else .30, lw=0,
                                zorder=3.3 if noise_on_top else 1.4)
+                means.setdefault(id(a), (a, []))[1].append(_y(bgref["y"]))
                 a.plot(bgref["t"], _y(bgref["y"]), color=noise_color,
                        lw=noise_lw or lw * 1.35, ls=(0, (5, 2.5)),
                        alpha=_noise_alpha(noise_alpha, noise_on_top),
@@ -1745,7 +2096,8 @@ def plot_band_filtered(runs, band_mhz, noise=None, events=None, lo_mhz=None,
                 axr.grid(False)
                 axr.plot(rt, _y(rmean), color="0.72", lw=max(0.8, lw * 0.8),
                          zorder=1.2,
-                         label="raw |I,Q| (unfiltered, right axis)" if i == 0 else None)
+                         label=(f"raw |I,Q|{'²' if power else ''} (unfiltered, "
+                                f"right axis)") if i == 0 else None)
                 axr.tick_params(axis="y", colors="0.55",
                                 labelsize=max(8, plt.rcParams["ytick.labelsize"] - 3))
                 axr.yaxis.set_major_locator(plt.MaxNLocator(3))
@@ -1753,6 +2105,7 @@ def plot_band_filtered(runs, band_mhz, noise=None, events=None, lo_mhz=None,
             if envelope:
                 a.fill_between(tr["t"], _y(tr["lo"]), _y(tr["hi"]),
                                color=tr["color"], alpha=.22, lw=0, zorder=2)
+            means.setdefault(id(a), (a, []))[1].append(_y(tr["mean"]))
             a.plot(tr["t"], _y(tr["mean"]),
                    color=tr["color"],
                    lw=(noise_lw or lw * 1.35) if tr["noise"] else lw,
@@ -1770,6 +2123,14 @@ def plot_band_filtered(runs, band_mhz, noise=None, events=None, lo_mhz=None,
                 a.yaxis.set_major_locator(plt.MaxNLocator(4))
             if ylim is not None:
                 a.set_ylim(*ylim)
+        if autoscale and ylim is None:
+            for a, ys in means.values():
+                v = np.concatenate([np.ravel(y) for y in ys])
+                v = v[np.isfinite(v)]
+                if v.size:
+                    lo_v, hi_v = float(v.min()), float(v.max())
+                    pad = 0.05 * (hi_v - lo_v) or 0.05 * max(abs(hi_v), 1.0)
+                    a.set_ylim(lo_v - pad, hi_v + pad)
         for a in (axes[:1] if one else axes):
             a.grid(True)
         h, l = axes[0].get_legend_handles_labels()
@@ -1779,20 +2140,26 @@ def plot_band_filtered(runs, band_mhz, noise=None, events=None, lo_mhz=None,
         if h:
             fs_leg = max(9, plt.rcParams["legend.fontsize"] - 1)
             if one and legend_loc == "best":
-                axes[0].legend(h, l, loc="upper center", bbox_to_anchor=(0.5, -0.16),
-                               ncol=min(3, len(h)), frameon=False, fontsize=fs_leg)
+                _legend_below(axes[0], h, l, fs_leg, grow=ax is None)
             else:
                 axes[0].legend(h, l, loc="upper left", fontsize=fs_leg, framealpha=.85)
         if title is None:
             title = (f"band {band_mhz[0]:g}–{band_mhz[1]:g} MHz kept "
                      f"({(band_hz[1]-band_hz[0])/1e3:.0f} kHz wide), "
-                     f"back to the time domain")
+                     + ("in-band power vs time" if power
+                        else "back to the time domain"))
         import textwrap
-        (fig.suptitle if not one else axes[0].set_title)(textwrap.fill(title, 78),
-                                                        fontsize=plt.rcParams["axes.titlesize"])
+        (fig.suptitle if not one else axes[0].set_title)(
+            _with_scan(textwrap.fill(title, 78), scan_line),
+            fontsize=plt.rcParams["axes.titlesize"])
         axes[-1].set_xlabel(f"time in capture window [{C._TIME_UNIT_LABEL[time_unit]}]")
-        ylab = (("|v| in band [dBm]" if dbm else "20·log10|v| [dB re 1 count]")
-                if db else "In-band voltage magnitude (code)")
+        if power:
+            ylab = (("In-band power [dBm]" if dbm else
+                     "10·log10|v|² [dB re 1 count²]")
+                    if db else "In-band power (code²)")
+        else:
+            ylab = (("|v| in band [dBm]" if dbm else "20·log10|v| [dB re 1 count]")
+                    if db else "In-band voltage magnitude (code)")
         if one:
             axes[0].set_ylabel(ylab)
         else:
@@ -1804,17 +2171,30 @@ def plot_band_filtered(runs, band_mhz, noise=None, events=None, lo_mhz=None,
                       "axes": axes, "fig": fig}) if return_data else axes[0]
 
 
+def plot_band_power(runs, band_mhz, db=True, **kw):
+    """In-band POWER ``|v(t)|²`` vs time — :func:`plot_band_filtered` with
+    ``power=True``, in dBm by default (``db=False`` for linear counts²).
+    Every other option is the same as there.
+
+    ::
+
+        S.plot_band_power(11345, (175.35, 175.45), noise=11338)"""
+    return plot_band_filtered(runs, band_mhz, db=db, power=True, **kw)
+
+
 def analyze(rid, band_mhz=None, events=None, noise=None, lo_mhz=None,
             rbw_khz=10.0, span_mhz=None, center_mhz=None, window="hann",
             sideband=+1, average="mean", dbm_offset=None, dbm=True, db_ref=1.0,
             tlim=None, time_unit="ms", taper_frac=0.05, n_points=4000,
-            decimation=None, db=False, show_raw=False, split=True,
-            big_font=True, lw=1.2, cmap=None, color_by="auto",
+            decimation=None, db=False, band_power=False, show_raw=False,
+            split=True, big_font=True, lw=1.2, cmap=None, color_by="auto",
             noise_color=NOISE_COLOR, noise_lw=None, noise_alpha=None,
             noise_on_top=False, noise_average=True, noise_stat="mean",
-            noise_events=None,
-            spectrum_ylim=None, band_ylim=None, figsize=None,
-            band_figsize=None, save=None, prefix=None, dpi=150, quiet=False):
+            noise_events=None, show_drive=False, drive_mhz=None, drive_kw=None,
+            label_scan=False, spectrum_ylim=None, band_ylim=None,
+            band_autoscale=False, band_envelope=True, figsize=None,
+            band_figsize=None, zoom_mhz=None, zoom_khz=None, zoom_mode="panel",
+            save=None, prefix=None, dpi=150, quiet=False):
     """**The one call that does everything** — spectrum, band filter, summary.
 
     Paste-ready notebook example::
@@ -1853,6 +2233,12 @@ def analyze(rid, band_mhz=None, events=None, noise=None, lo_mhz=None,
         S.analyze(11345, tlim=(16.0, 16.5), time_unit="ms", rbw_khz=2,
                   span_mhz=1, band_mhz=(175.35, 175.45), save="~/plots")
 
+        # whole spectrum, plus close-ups 200 kHz wide around two lines
+        S.analyze(11345, zoom_mhz=[175.4, 176.1], zoom_khz=200)
+
+        # in-band power vs time (dBm) instead of the voltage magnitude
+        S.analyze(11345, band_mhz=(175.35, 175.45), band_power=True, db=True)
+
         # conjugated DDC (spectrum mirrored about the LO), explicit LO
         S.analyze(11345, lo_mhz=175.7, sideband=-1, span_mhz=4)
 
@@ -1864,6 +2250,15 @@ def analyze(rid, band_mhz=None, events=None, noise=None, lo_mhz=None,
     ``band_mhz``        ``(f1, f2)`` in MHz. Given, it is shaded on the spectrum
                         AND produces the second figure — the band-filtered
                         ``|v(t)|``. Left out, only the spectrum is drawn.
+    ``band_autoscale``  scale each band-filtered panel's y axis to its mean
+                        (decimated) curve instead of the faint min–max
+                        envelope around it; ``band_ylim`` overrides it.
+    ``band_envelope``   ``False`` hides the faint min–max envelope of the
+                        band-filtered panels and draws only the decimated
+                        (per-bin mean) curve.
+    ``band_power``      plot the band-filtered in-band POWER ``|v|²``
+                        instead of the voltage ``|v|`` (counts², or dBm with
+                        ``db=True`` — same scale as the spectrum).
     ``events``          capture numbers to use (default: every capture).
     ``noise``           RID(s) whose captures give the background. On the
                         spectrum they are averaged (in power) into ONE black
@@ -1898,6 +2293,19 @@ def analyze(rid, band_mhz=None, events=None, noise=None, lo_mhz=None,
     ``tlim``            analyse only this slice of the capture, in ``time_unit``:
                         one ``(t0, t1)``, or several disjoint windows
                         ``[(a0, a1), (b0, b1), ...]`` pooled into one spectrum.
+    ``show_drive``      shade the drive-ON spans behind the band-filtered
+                        panels: ``True`` measures them in each capture
+                        (:func:`drive_windows` at ``drive_mhz``, default the
+                        run's ``pulse_freq``; ``drive_kw`` for its other
+                        options), ``"programmed"`` uses the config's spans.
+    ``zoom_mhz``        close-up(s) of the spectrum around these RF
+                        frequencies, ``zoom_khz`` wide (default 40 RBW bins),
+                        in a column right of the spectrum —
+                        ``zoom_mode="inset"`` puts them inside it instead.
+    ``label_scan``      name the scanned parameters (``P_load``, ``Ex``, … — see
+                        :func:`scan_params`) of a ``...Scans`` point on the
+                        figures: under the title for one RID, in each RID's
+                        own label when several are plotted.
     ``save``            a directory: writes ``rf_spectrum_<tag>.png`` and
                         ``band_<f1>-<f2>MHz_<tag>.png`` (``prefix``/``dpi``).
     ``quiet``           suppress the printed summary.
@@ -1905,10 +2313,12 @@ def analyze(rid, band_mhz=None, events=None, noise=None, lo_mhz=None,
     Everything else is passed through to :func:`plot_rf_spectrum` and
     :func:`plot_band_filtered`.
 
-    Returns a dict with ``ax_spectrum``/``fig_spectrum``, ``ax_band``/
+    Returns a dict with ``ax_spectrum``/``fig_spectrum``, ``ax_zoom`` (the
+    close-up axes, if any), ``ax_band``/
     ``fig_band``, the ``spectra`` and ``traces`` data, ``rbw``, ``nseg`` and
     the list of files ``saved``."""
-    out = {"ax_spectrum": None, "fig_spectrum": None, "ax_band": None,
+    out = {"ax_spectrum": None, "fig_spectrum": None, "ax_zoom": [],
+           "ax_band": None,
            "fig_band": None, "spectra": [], "traces": [], "rbw": None,
            "nseg": None, "band_hz": None, "band_background": None, "saved": []}
     tag = prefix or _tag(rid)
@@ -1924,12 +2334,14 @@ def analyze(rid, band_mhz=None, events=None, noise=None, lo_mhz=None,
                          noise_alpha=noise_alpha, noise_on_top=noise_on_top,
                          noise_average=noise_average,
                          noise_stat=noise_stat, noise_events=noise_events,
+                         zoom_mhz=zoom_mhz, zoom_khz=zoom_khz,
+                         zoom_mode=zoom_mode, label_scan=label_scan,
                          return_data=True)
     if r is None:
         return out
     ax, d = r
     out.update(ax_spectrum=ax, fig_spectrum=ax.figure, spectra=d["spectra"],
-               rbw=d["rbw"], nseg=d["nseg"])
+               rbw=d["rbw"], nseg=d["nseg"], ax_zoom=d["zoom_axes"])
     if not quiet:
         nw = len(_norm_windows(tlim) or [1])
         print(f"\nRF spectrum — RBW {d['rbw']/1e3:.2f} kHz, {d['nseg']} averages"
@@ -1946,16 +2358,21 @@ def analyze(rid, band_mhz=None, events=None, noise=None, lo_mhz=None,
                                 lo_mhz=lo_mhz, sideband=sideband,
                                 taper_frac=taper_frac, tlim=tlim,
                                 time_unit=time_unit, n_points=n_points,
-                                decimation=decimation, envelope=True, db=db,
+                                decimation=decimation, envelope=band_envelope,
+                                db=db,
+                                power=band_power,
                                 db_ref=db_ref, dbm_offset=dbm_offset, dbm=dbm,
                                 show_raw=show_raw, split=split,
-                                figsize=band_figsize, ylim=band_ylim, lw=lw,
+                                figsize=band_figsize, ylim=band_ylim,
+                                autoscale=band_autoscale, lw=lw,
                                 big_font=big_font, cmap=cmap, color_by=color_by,
                                 noise_color=noise_color, noise_lw=noise_lw,
                                 noise_alpha=noise_alpha,
                                 noise_on_top=noise_on_top,
                                 noise_average=noise_average,
                                 noise_stat=noise_stat, noise_events=noise_events,
+                                show_drive=show_drive, drive_mhz=drive_mhz,
+                                drive_kw=drive_kw, label_scan=label_scan,
                                 return_data=True)
         if r2 is not None:
             ax2, d2 = r2
@@ -1966,11 +2383,17 @@ def analyze(rid, band_mhz=None, events=None, noise=None, lo_mhz=None,
                       f"({(band_mhz[1]-band_mhz[0])*1e3:.0f} kHz wide)")
                 b = d2["background"]
                 if b is not None:
-                    print(f"  {b['label']:28s} level {np.nanmean(b['y']):8.3f}"
-                          f" ± {np.nanmean(b['sd']):.3f}   (counts)")
+                    print(f"  {b['label']:28s} level {np.nanmean(b['y']):8.4g}"
+                          f" ± {np.nanmean(b['sd']):.4g}   "
+                          f"({'counts²' if band_power else 'counts'})")
                 for t in d2["traces"]:
-                    print(f"  {t['label']:28s} rms {t['rms']:8.3f}   "
-                          f"peak {t['peak']:8.2f}   (counts)")
+                    if band_power:
+                        print(f"  {t['label']:28s} mean power "
+                              f"{t['power_mean']:9.4g}   peak "
+                              f"{t['power_peak']:9.4g}   (counts²)")
+                    else:
+                        print(f"  {t['label']:28s} rms {t['rms']:8.3f}   "
+                              f"peak {t['peak']:8.2f}   (counts)")
 
     if save:
         d_out = os.path.expanduser(str(save))
@@ -2024,6 +2447,9 @@ examples:
   # one event of two runs, with a noise run as the grey background spectrum
   python rfsoc_spectrum.py 11344 11345 --noise 11338 --events 1 \\
       --span 6 --band 175.3 175.5 --outdir ~/plots
+
+  # full spectrum plus a 200 kHz close-up around 175.4 MHz
+  python rfsoc_spectrum.py 11345 --zoom 175.4 --zoom-width 200
 
   # zoom the analysis onto 16.0-16.5 ms of the capture, show instead of save
   python rfsoc_spectrum.py 11345 --tlim 16.0 16.5 --time-unit ms --rbw 2 \\
@@ -2080,6 +2506,14 @@ def _parse_args(argv=None):
                    help="plotted span (default: the whole sample rate)")
     g.add_argument("--center", type=float, default=None, metavar="MHz",
                    help="centre of the span (default: the LO)")
+    g.add_argument("--zoom", nargs="+", type=float, default=None, metavar="MHz",
+                   help="add a close-up of the spectrum around each of these "
+                        "RF frequencies")
+    g.add_argument("--zoom-width", nargs="+", type=float, default=None,
+                   metavar="kHz", help="width of the close-up(s), one for all "
+                                       "or one each (default: 40 x RBW)")
+    g.add_argument("--zoom-inset", action="store_true",
+                   help="draw the close-ups inside the spectrum axes")
     g.add_argument("--window", default="hann", help="FFT window (default: hann)")
     g.add_argument("--sideband", type=int, choices=(1, -1), default=1,
                    help="+1: f_RF = LO + f_baseband (default); -1 for a "
@@ -2104,6 +2538,15 @@ def _parse_args(argv=None):
                    help="fixed samples per display bin (overrides --n-points)")
     g.add_argument("--db", action="store_true",
                    help="plot 20*log10|v| instead of counts")
+    g.add_argument("--no-envelope", action="store_true",
+                   help="hide the min-max envelope, draw only the decimated "
+                        "mean curve")
+    g.add_argument("--autoscale", action="store_true",
+                   help="scale each time-domain panel's y axis to its mean "
+                        "curve, not the min-max envelope")
+    g.add_argument("--power", action="store_true",
+                   help="plot the in-band power |v|^2 instead of |v| "
+                        "(with --db: 10*log10|v|^2 in dBm)")
     g.add_argument("--raw", action="store_true",
                    help="also draw the unfiltered |I,Q| on a twin right axis")
     g.add_argument("--no-split", action="store_true",
@@ -2141,11 +2584,15 @@ def main(argv=None):
     out = analyze(a.rid if len(a.rid) > 1 else a.rid[0],
                   band_mhz=a.band, events=events, noise=a.noise, lo_mhz=a.lo,
                   rbw_khz=a.rbw, span_mhz=a.span, center_mhz=a.center,
+                  zoom_mhz=a.zoom, zoom_khz=a.zoom_width,
+                  zoom_mode="inset" if a.zoom_inset else "panel",
                   window=a.window, sideband=a.sideband, dbm_offset=a.dbm_offset,
                   dbm=not a.no_dbm,
                   tlim=_cli_tlim(a.tlim), time_unit=a.time_unit,
                   taper_frac=a.taper,
                   n_points=a.n_points, decimation=a.decimation, db=a.db,
+                  band_power=a.power, band_autoscale=a.autoscale,
+                  band_envelope=not a.no_envelope,
                   show_raw=a.raw, split=not a.no_split,
                   noise_average=not a.no_noise_average, noise_stat=a.noise_stat,
                   noise_events=(None if a.noise_events is None

@@ -582,6 +582,9 @@ class Keithley2100(Instrument):
     def measure_V(self): 
         return float(self.instrument.query("MEAS:VOLT:DC?"))
 
+    def measure_I(self):
+        return float(self.instrument.query("MEAS:CURR:DC?"))
+
 
 class Agilent34461A(Instrument): 
     def __init__(self, address, name='Agilent34461A', **kwargs):

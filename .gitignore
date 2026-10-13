@@ -6,3 +6,7 @@ __pycache__/
 */*/.ipynb_checkpoints
 logs
 .vscode
+*.csv 
+*.npz
+*.cal
+*.png

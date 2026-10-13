@@ -22,8 +22,8 @@ import matplotlib.pyplot as plt
 big_plt_font()
 warnings.filterwarnings('once')
 
-filename = 'PCB_3layer_trap_including_RFwires_after_circulator_20260824_155833.csv'
-folder_path = r'edes/modules/VNA/PCB_trap_drive'
+filename = '3layer_trap_drive_wire_fixed_warmed_20260922_163835.csv'
+folder_path = r'/home/electron/edes/edes/modules/VNA/3layer_trap_drive'
 def plot_S11_fit(f, complex_data): 
     port1 = circuit.reflection_port()
     port1.add_data(f,complex_data)
