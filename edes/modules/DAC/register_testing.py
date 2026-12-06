@@ -1,13 +1,10 @@
 from FPGA import *
 from XEM7001_cryoDAC import *
 import time
-
-board = FPGA()
-
-board.set_voltage(0, 1.8/10 * 4)
-
-start = time.time()
-board.send()
+devices = ok.FrontPanelDevices()
+dev = devices.Open()
+dev.ConfigureFPGA('/home/electron/edes/edes/modules/FPGA/projects/test_registers/build/test_registers.bit')
+dp = dev.GetFPGADataPortClassic()
 
 # board = Board()
 # board.all_off()
@@ -15,11 +12,6 @@ board.send()
 # time.sleep(1)
 # board.turn_off(10)
 # board.turn_on(1)
-
-print("".join(board.read()))
-print("start")
-board.board.dev.Close()
-
         
 
 

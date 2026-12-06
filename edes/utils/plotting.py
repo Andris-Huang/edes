@@ -30,7 +30,7 @@ def big_plt_font():
     """
     plt.rcParams.update({'figure.figsize': single_fig_size,
                          'font.size': 14,
-                         'lines.markersize': 8,
+                         'lines.markersize': 5,
                          'lines.linewidth': 2.5,
                          'xtick.labelsize': 15,
                          'ytick.labelsize': 15,
@@ -38,7 +38,7 @@ def big_plt_font():
 
 def hollow_plt_font(): 
     plt.rcParams.update({'font.size': 14,
-                         'lines.markersize': 9,
+                         'lines.markersize': 5,
                          'lines.linewidth': 2.5,
                          'xtick.labelsize': 15,
                          'ytick.labelsize': 15,
@@ -208,3 +208,71 @@ def plot_generated_timelines(compiled_signals, title=None):
     plt.tight_layout(rect=[0, 0, 1, 0.96])
     plt.show()
 
+def sci(x, sig=2):
+    exp = int(np.floor(np.log10(abs(x))))
+    mant = x / 10**exp
+    return rf'{mant:.{sig}f} \times 10^{{{exp}}}'
+
+def sci_pm(v, err, sig=1):
+    exp = int(np.floor(np.log10(abs(v))))
+    return rf'({v/10**exp:.{sig}f} \pm {err/10**exp:.{sig}f}) \times 10^{{{exp}}}'
+
+# ------------------------------------------------------------------ title case (user 2026-11-24)
+TITLE_MINOR = {"a", "an", "the", "and", "but", "or", "nor", "for", "as", "at", "by", "in", "of",
+               "on", "per", "to", "via", "vs", "vs.", "off", "into", "from", "with"}
+
+
+def title_case(s):
+    """Headline style for titles, axis labels and legend entries: "time in capture (ms)" ->
+    "Time in Capture (ms)", "(a) in-band" -> "(a) In-Band", "out-of-band power" -> "Out-of-Band Power".
+
+    Every word gets a capital first letter except short minor words (in, of, vs, per, ...; capitalized
+    when first). Left as written: mathtext ($...$), words that already contain a capital or a digit
+    (RID, RF, MHz, V_hold, 12607), and single-token brackets (units "(ms)", "(nW)", panel labels "(a)")."""
+    if not s or not isinstance(s, str):
+        return s
+    out, in_math, first = [], False, True
+    for tok in s.split(" "):
+        if tok == "" or in_math or "$" in tok:
+            if tok.count("$") % 2:
+                in_math = not in_math
+            out.append(tok)
+            if "$" in tok:
+                first = False
+            continue
+        if tok.startswith("(") and tok.endswith(")"):          # unit / panel label
+            out.append(tok)
+            continue
+        lead = len(tok) - len(tok.lstrip("([\"'"))
+        tail = len(tok) - len(tok.rstrip(")]\"'.,;:!?"))
+        core = tok[lead:len(tok) - tail] if tail else tok[lead:]
+        pre, post = tok[:lead], tok[len(tok) - tail:] if tail else ""
+        if not core or any(c.isupper() or c.isdigit() for c in core) or not core[0].isalpha():
+            out.append(tok)
+            first = first and not core
+            continue
+        parts = core.split("-")
+        new = []
+        for i, p in enumerate(parts):
+            # minor words stay lowercase: inside a hyphenated word ("Out-of-Band") or when not first
+            minor = p.lower() in TITLE_MINOR and (0 < i < len(parts) - 1 if len(parts) > 1 else not first)
+            new.append(p if (minor or not p) else p[0].upper() + p[1:])
+        out.append(pre + "-".join(new) + post)
+        first = post.endswith(":")                               # "RID 1: signal" -> "Signal"
+    return " ".join(out)
+
+
+def title_case_figure(fig):
+    """apply :func:`title_case` to the suptitle and to every axes' title, x/y labels (incl. twin and
+    colorbar axes) and legend entries of ``fig``; tick labels, texts and captions are not touched"""
+    st = getattr(fig, "_suptitle", None)
+    if st is not None:
+        st.set_text(title_case(st.get_text()))
+    for ax in fig.axes:
+        for t in (ax.title, ax._left_title, ax._right_title, ax.xaxis.label, ax.yaxis.label):
+            t.set_text(title_case(t.get_text()))
+        leg = ax.get_legend()
+        if leg is not None:
+            for t in leg.get_texts():
+                t.set_text(title_case(t.get_text()))
+    return fig

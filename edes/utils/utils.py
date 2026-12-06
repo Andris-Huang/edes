@@ -70,6 +70,24 @@ def beep_VS(sequence='EE0E0CE0G000g'):
         time.sleep(0.05)
 
 
+def beep_VS_failed(sequence='B0F00F0F00E0D0C'): 
+    freq_table = {'C': 261.63,
+                  'D': 293.66,
+                  'E': 329.63,
+                  'F': 349.23,
+                  'G': 392.00,
+                  'A': 440.00,
+                  'B': 246.94, 
+                  'g': 196}
+    for i in sequence:
+        if i == '0': 
+            time.sleep(0.02)
+        else: 
+            beep(frequency=freq_table[i], duration_seconds=0.1)
+        time.sleep(0.02)
+
+
+
 def beep_python():
     command = [
         "/home/electron/miniconda3/envs/e/bin/python", 

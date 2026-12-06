@@ -69,6 +69,26 @@ class RigolDP832A(Instrument):
         self.select_channel(channel)
         response = self.query(f'MEAS:CURR?')
         return float(response.strip())  
+
+    def set_ovp(self, channel, voltage):
+        """Arm over-voltage protection: output turns off above `voltage`."""
+        self.write(f':OUTP:OVP:VAL CH{channel},{voltage}')
+        self.write(f':OUTP:OVP CH{channel},ON')
+
+    def set_ocp(self, channel, current):
+        """Arm over-current protection: output turns off above `current`."""
+        self.write(f':OUTP:OCP:VAL CH{channel},{current}')
+        self.write(f':OUTP:OCP CH{channel},ON')
+
+    def protection_status(self, channel):
+        """{'ovp': (on, value, tripped), 'ocp': (...)} for one channel."""
+        out = {}
+        for p in ('OVP', 'OCP'):
+            on = self.query(f':OUTP:{p}? CH{channel}').strip() == 'ON'
+            val = float(self.query(f':OUTP:{p}:VAL? CH{channel}'))
+            trip = self.query(f':OUTP:{p}:QUES? CH{channel}').strip() == 'YES'
+            out[p.lower()] = (on, val, trip)
+        return out
     
 
 class SiglentSPD3303X_E(Instrument): 
@@ -585,8 +605,15 @@ class Keithley2100(Instrument):
     def measure_I(self):
         return float(self.instrument.query("MEAS:CURR:DC?"))
 
+    def configure_V(self, V_range):
+        """DC volts on a fixed range (0.1, 1, 10, 100, 1000 V); read with read()"""
+        self.instrument.write(f"CONF:VOLT:DC {V_range}")
 
-class Agilent34461A(Instrument): 
+    def read(self):
+        return float(self.instrument.query("READ?"))
+
+
+class Agilent34461A(Instrument):
     def __init__(self, address, name='Agilent34461A', **kwargs):
         super().__init__(address, name=name, **kwargs)
 
@@ -754,6 +781,67 @@ class RigolDG4062(Instrument):
         self.write(f":OUTPut{channel}:TRIGger ON")
         self.write(f"{ch}:BURSt:TRIGger:SLOPe POSitive")
 
+    def set_load(self, channel=1, load='INFinity'):
+        """Output load setting: 'INFinity' (HighZ) or ohms. The Rigol scales its
+        programmed voltages for this load, so a HighZ target (e.g. a variable
+        attenuator's control port) needs 'INFinity' to get the programmed volts."""
+        self.write(f":OUTPut{channel}:IMPedance {load}")
+
+    def get_load(self, channel=1):
+        return self.query(f":OUTPut{channel}:IMPedance?").strip()
+
+    def get_errors(self, max_n=10):
+        """Drain the SCPI error queue; returns the non-zero entries."""
+        errs = []
+        for _ in range(max_n):
+            e = self.query(":SYSTem:ERRor?").strip()
+            if e.startswith('0') or e.startswith('+0'):
+                break
+            errs.append(e)
+        return errs
+
+    def configure_triggered_arb(self, voltages, period, channel=1,
+                                trigger_source='EXTernal', slope='POSitive',
+                                load='INFinity', trigger_delay=0.0):
+        """
+        One-shot arbitrary waveform per trigger: the output idles at voltages[0]
+        (burst idle = first point), plays `voltages` once over `period` seconds on
+        each trigger edge, then returns to idle. The waveform should end where it
+        starts so the hold level is continuous.
+
+        trigger_source: 'EXTernal' (rear-panel Ext Trig BNC), 'MANual' (*TRG /
+        fire_burst) or 'INTernal'. load: see set_load. Returns the SCPI error
+        queue after configuring (empty list = accepted).
+        """
+        ch = f":SOURce{channel}"
+        voltages = np.asarray(voltages, dtype=float)
+        v_max, v_min = float(voltages.max()), float(voltages.min())
+        ampl = max(v_max - v_min, 1e-3)
+        offset = (v_max + v_min) / 2.0
+        normalized = np.clip((voltages - offset) / (ampl / 2.0), -1.0, 1.0)
+        csv_points = ",".join(f"{p:.4f}" for p in normalized)
+
+        self.get_errors()                      # start from an empty queue
+        self.set_load(channel, load)           # before the voltages: they are load-scaled
+        self.write(f"{ch}:DATA VOLATILE, {csv_points}")
+        self.write(f"{ch}:FUNCtion USER")
+        self.write(f"{ch}:FREQuency {1.0 / period}")
+        self.write(f"{ch}:VOLTage:AMPLitude {ampl}")
+        self.write(f"{ch}:VOLTage:OFFSet {offset}")
+
+        # DG4000 firmware 00.01.14: N-cycle burst is MODE TRIGgered + NCYCles, and
+        # there is no BURSt:IDLE - between bursts the output holds the level at the
+        # burst start phase, i.e. voltages[0] for PHASe 0 (checked 2026-10-15).
+        self.write(f"{ch}:BURSt:STATe ON")
+        self.write(f"{ch}:BURSt:MODE TRIGgered")
+        self.write(f"{ch}:BURSt:NCYCles 1")
+        self.write(f"{ch}:BURSt:PHASe 0")
+        self.write(f"{ch}:BURSt:TDELay {trigger_delay}")
+        self.write(f"{ch}:BURSt:TRIGger:SOURce {trigger_source}")
+        self.write(f"{ch}:BURSt:TRIGger:SLOPe {slope}")
+        self.query("*OPC?")
+        return self.get_errors()
+
     def fire_burst(self):
         self.write(f"*TRG")
 
@@ -773,7 +861,76 @@ class RigolDG4062(Instrument):
         self.set_output(channel=ch, state=False)
 
 
-class Zotino(Instrument): 
+class RigolDG1032Z(Instrument):
+    """Rigol DG1000Z-series AWG (DG1032Z: 2 ch, 30 MHz, max 20 Vpp into HighZ)."""
+    def __init__(self, address, name='RigolDG1032Z', channel=1, **kwargs):
+        super().__init__(address, name=name, **kwargs)
+        self.write("*CLS")
+        self.channel = channel
+
+    def set_load(self, channel=1, load='INFinity'):
+        """'INFinity' (HighZ) or ohms; programmed voltages are scaled for this load."""
+        self.write(f":OUTPut{channel}:IMPedance {load}")
+
+    def set_sine(self, freq, vpp, offset=0.0, channel=None, load='INFinity'):
+        ch = self.channel if channel is None else channel
+        self.set_load(ch, load)
+        self.write(f":SOURce{ch}:VOLTage:UNIT VPP")
+        self.write(f":SOURce{ch}:APPLy:SINusoid {freq},{vpp},{offset},0")
+
+    def set_dc(self, level, channel=None, load='INFinity'):
+        """DC output at `level` volts (into HighZ: -10..10 V)."""
+        ch = self.channel if channel is None else channel
+        self.set_load(ch, load)
+        self.write(f":SOURce{ch}:APPLy:DC DEF,DEF,{level}")
+
+    def set_dc_level(self, level, channel=None):
+        """Change the DC level only (works while the output is on). Note: in DC mode
+        :VOLTage:OFFSet? reads 0 on firmware 00.01.12; :APPLy? reports the level."""
+        ch = self.channel if channel is None else channel
+        self.write(f":SOURce{ch}:APPLy:DC DEF,DEF,{level}")
+
+    def set_vpp(self, vpp, channel=None):
+        """Change the amplitude only (works while the output is on)."""
+        ch = self.channel if channel is None else channel
+        self.write(f":SOURce{ch}:VOLTage {vpp}")
+
+    def get_vpp(self, channel=None):
+        ch = self.channel if channel is None else channel
+        return float(self.query(f":SOURce{ch}:VOLTage?"))
+
+    def get_errors(self, max_n=10):
+        errs = []
+        for _ in range(max_n):
+            e = self.query(":SYSTem:ERRor?").strip()
+            if e.startswith('0') or e.startswith('+0'):
+                break
+            errs.append(e)
+        return errs
+
+    def write(self, command):
+        """Write, then wait for completion (*OPC?) so back-to-back commands are not lost."""
+        self.instrument.write(command)
+        self.instrument.query("*OPC?")
+
+    def set_output(self, channel=1, state=True, retries=3):
+        """Sets the output and checks it by readback; raises if it does not take."""
+        target = 'ON' if state else 'OFF'
+        for _ in range(retries):
+            self.write(f":OUTPut{channel} {target}")
+            if self.query(f":OUTPut{channel}?").strip() == target:
+                return
+            sleep(0.2)
+        raise RuntimeError(f"{self.name} CH{channel} output did not turn {target}")
+
+    def output_on(self, ch=None):
+        self.set_output(channel=self.channel if ch is None else ch, state=True)
+
+    def output_off(self, ch=None):
+        self.set_output(channel=self.channel if ch is None else ch, state=False)
+
+
+class Zotino(Instrument):
     def __init__(self, address, name='Zotino', 
                  cfile=None, calibration_file=None ,voltage_map=None,
                  sweeper='/home/electron/artiq/src/artiq/applets/testGUI.py', 

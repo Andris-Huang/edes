@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+# xem - command-line RTL sim / build / program flow for the Opal Kelly XEM7001.
+#
+# Project mode (PROJ = folder with .v/.sv + .xdc, optional project.conf):
+#   xem new     NAME|PATH                 create a project from config/templates
+#   xem sim     PROJ [-time T] [-gui]     simulate the project's testbench
+#   xem build   PROJ                      synthesize + implement -> PROJ/build/TOP.bit
+#   xem program PROJ|file.bit [-serial SN]
+#   xem deploy  PROJ [-serial SN]         build + program
+#   xem list                              list connected boards
+#   xem clear   [-serial SN]              erase the FPGA configuration (unload the bitstream)
+#   xem clean   PROJ                      remove PROJ/build and PROJ/sim_build
+#
+# File mode (no project folder):
+#   xem sim   [-top TB] [-time T] [-gui] [-fp|-nofp] [-D DEF] [-o DIR] files...
+#   xem build [-top TOP] -xdc FILE [-fp|-nofp] [-j N] [-o DIR] files...
+#
+# Defaults live in config/flow.conf.
+set -euo pipefail
+
+FLOW_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+CONFIG_DIR="$FLOW_DIR/config"
+source "$CONFIG_DIR/flow.conf"
+
+die()  { echo "xem: error: $*" >&2; exit 1; }
+info() { echo "xem: $*"; }
+
+usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+load_vivado() {
+    command -v xvlog >/dev/null 2>&1 && return
+    [[ -f "$VIVADO_SETTINGS" ]] || die "Vivado settings not found: $VIVADO_SETTINGS (edit config/flow.conf)"
+    # settings64.sh is not written for 'set -u'
+    set +u; source "$VIVADO_SETTINGS" >/dev/null; set -u
+}
+
+abspath() { realpath -m "$1"; }
+
+first_module() { grep -m1 -oP '^\s*module\s+\K\w+' "$1"; }
+
+uses_okhost() { grep -qE '\bokHost\b|okHostCalls\.v' "$@"; }
+
+is_tb() { [[ "$(basename "$1")" =~ (_tb\.|^tb_) ]]; }
+
+# Top-level guess: the declared module that no other source instantiates.
+guess_top() {
+    local mods=() m cands=()
+    for f in "$@"; do
+        while read -r m; do mods+=("$m"); done < <(grep -oP '^\s*module\s+\K\w+' "$f")
+    done
+    for m in "${mods[@]}"; do
+        (( $(cat "$@" | grep -cw "$m") == 1 )) && cands+=("$m")
+    done
+    ((${#cands[@]} == 1)) || die "cannot infer top module (candidates: ${cands[*]:-none}); set TOP in project.conf or pass -top"
+    echo "${cands[0]}"
+}
+
+# ---------------------------------------------------------------------------
+# Project loading: fills PROJ_DIR, PROJ_SRCS, PROJ_TBS, PROJ_XDCS and sources
+# project.conf (TOP, TB_TOP, SIM_TIME, XEM_PART, ...).
+load_project() {
+    PROJ_DIR="$(abspath "$1")"
+    [[ -d "$PROJ_DIR" ]] || die "not a project folder: $1"
+    PROJ_SRCS=(); PROJ_TBS=(); PROJ_XDCS=()
+    TOP=""; TB_TOP=""
+    shopt -s nullglob
+    for f in "$PROJ_DIR"/*.v "$PROJ_DIR"/*.sv "$PROJ_DIR"/*.vhd "$PROJ_DIR"/*.vhdl; do
+        if is_tb "$f"; then PROJ_TBS+=("$f"); else PROJ_SRCS+=("$f"); fi
+    done
+    PROJ_XDCS=("$PROJ_DIR"/*.xdc)
+    shopt -u nullglob
+    [[ -f "$PROJ_DIR/project.conf" ]] && source "$PROJ_DIR/project.conf"
+    ((${#PROJ_SRCS[@]})) || die "no design sources (*.v, *.sv, *.vhd) in $PROJ_DIR"
+}
+
+# ---------------------------------------------------------------------------
+cmd_new() {
+    (($#)) || die "usage: xem new NAME|PATH"
+    local dest="$1"
+    [[ "$dest" == */* ]] || dest="$PROJECTS_DIR/$dest"
+    dest="$(abspath "$dest")"
+    [[ -e "$dest" ]] && die "already exists: $dest"
+    local top; top="$(basename "$dest" | tr -c 'A-Za-z0-9_\n' '_')"
+    [[ "$top" =~ ^[A-Za-z_] ]] || top="top_$top"
+    mkdir -p "$dest"
+    sed "s/__TOP__/$top/g" "$CONFIG_DIR/templates/top.v"        > "$dest/$top.v"
+    sed "s/__TOP__/$top/g" "$CONFIG_DIR/templates/top_tb.v"     > "$dest/${top}_tb.v"
+    sed "s/__TOP__/$top/g" "$CONFIG_DIR/templates/project.conf" > "$dest/project.conf"
+    cp "$XEM_XDC_TEMPLATE" "$dest/xem7001.xdc"
+    info "created $dest"
+    ls -1 "$dest" | sed 's/^/    /'
+}
+
+# ---------------------------------------------------------------------------
+cmd_sim() {
+    local top="" time="" gui=0 fp="auto" out="" defs=() srcs=()
+    if (($#)) && [[ -d "$1" ]]; then
+        load_project "$1"; shift
+        ((${#PROJ_TBS[@]})) || die "no testbench (*_tb.v / tb_*.v) in $PROJ_DIR"
+        srcs=("${PROJ_SRCS[@]}" "${PROJ_TBS[@]}")
+        top="$TB_TOP"
+        [[ -n "$top" ]] || { ((${#PROJ_TBS[@]} == 1)) && top="$(first_module "${PROJ_TBS[0]}")"; }
+        out="$PROJ_DIR/sim_build"
+    fi
+    while (($#)); do
+        case "$1" in
+            -top)  top="$2"; shift 2 ;;
+            -time) time="$2"; shift 2 ;;
+            -gui)  gui=1; shift ;;
+            -fp)   fp=1; shift ;;
+            -nofp) fp=0; shift ;;
+            -D)    defs+=(-d "$2"); shift 2 ;;
+            -o)    out="$2"; shift 2 ;;
+            -h|--help) usage ;;
+            -*)    die "sim: unknown option $1" ;;
+            *)     [[ -f "$1" ]] || die "no such file: $1"; srcs+=("$(abspath "$1")"); shift ;;
+        esac
+    done
+    ((${#srcs[@]})) || die "sim: no source files given"
+    [[ -n "$top" ]] || top="$(first_module "${srcs[-1]}")" || die "cannot infer -top"
+    [[ -n "$time" ]] || time="$SIM_TIME"
+    [[ "$fp" == auto ]] && { uses_okhost "${srcs[@]}" && fp=1 || fp=0; }
+    out="$(abspath "${out:-sim_build/$top}")"
+    mkdir -p "$out"
+
+    load_vivado
+    local glbl="$XILINX_VIVADO/data/verilog/src/glbl.v"
+    local v=() sv=() vhd=() inc=()
+    for f in "${srcs[@]}"; do
+        case "$f" in
+            *.sv)          sv+=("$f"); inc+=(-i "$(dirname "$f")") ;;
+            *.vhd|*.vhdl)  vhd+=("$f") ;;
+            *)             v+=("$f");  inc+=(-i "$(dirname "$f")") ;;
+        esac
+    done
+    if ((fp)); then
+        info "including FrontPanel USB2 simulation models"
+        inc+=(-i "$FP_SIM_DIR")
+        for m in okHost okWireIn okWireOut okWireOR okTriggerIn okTriggerOut \
+                 okPipeIn okPipeOut okBTPipeIn okBTPipeOut; do
+            v=("$FP_SIM_DIR/$m.v" "${v[@]}")
+        done
+    fi
+
+    cd "$out"
+    info "compiling into $out (top=$top)"
+    xvlog --nolog "${inc[@]}" "${defs[@]}" "$glbl" "${v[@]}" > xvlog.log 2>&1 \
+        || { cat xvlog.log; die "xvlog failed"; }
+    if ((${#sv[@]})); then
+        xvlog --nolog -sv "${inc[@]}" "${defs[@]}" "${sv[@]}" >> xvlog.log 2>&1 \
+            || { cat xvlog.log; die "xvlog -sv failed"; }
+    fi
+    if ((${#vhd[@]})); then
+        xvhdl --nolog "${vhd[@]}" > xvhdl.log 2>&1 || { cat xvhdl.log; die "xvhdl failed"; }
+    fi
+    grep -E '^(WARNING|CRITICAL)' xvlog.log || true
+
+    info "elaborating"
+    xelab --nolog -debug typical -timescale 1ns/1ps -L unisims_ver -L unimacro_ver \
+        -s "${top}_snap" "work.$top" work.glbl > xelab.log 2>&1 \
+        || { cat xelab.log; die "xelab failed"; }
+    grep -E '^(WARNING|CRITICAL)' xelab.log | grep -v 'XSIM 43-3431' || true
+
+    local runcmd="run $time"; [[ "$time" == all ]] && runcmd="run all"
+    if ((gui)); then
+        printf 'log_wave -r /\nadd_wave /%s/*\n%s\n' "$top" "$runcmd" > run.tcl
+        info "launching xsim GUI"
+        xsim "${top}_snap" -gui -wdb "$top.wdb" -tclbatch run.tcl -log xsim.log
+    else
+        printf 'log_wave -r /\n%s\nquit\n' "$runcmd" > run.tcl
+        info "simulating ($runcmd)"
+        xsim "${top}_snap" -wdb "$top.wdb" -tclbatch run.tcl -log xsim.log \
+            | sed -n '/^## run/,$p' | grep -vE '^## |^INFO: \[Common|^Time resolution' || true
+        grep -qE '^(ERROR|FATAL)' xsim.log && die "simulation reported errors (see $out/xsim.log)"
+        info "waveform: $out/$top.wdb   (view: xsim -gui $out/$top.wdb)"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Sets BUILT_BIT on success.
+cmd_build() {
+    local top="" fp="auto" out="" jobs="$BUILD_JOBS" srcs=() xdcs=()
+    if (($#)) && [[ -d "$1" ]]; then
+        load_project "$1"; shift
+        srcs=("${PROJ_SRCS[@]}"); xdcs=("${PROJ_XDCS[@]}")
+        top="$TOP"
+        out="$PROJ_DIR/build"
+    fi
+    while (($#)); do
+        case "$1" in
+            -top)  top="$2"; shift 2 ;;
+            -xdc)  xdcs+=("$(abspath "$2")"); shift 2 ;;
+            -fp)   fp=1; shift ;;
+            -nofp) fp=0; shift ;;
+            -j)    jobs="$2"; shift 2 ;;
+            -o)    out="$2"; shift 2 ;;
+            -h|--help) usage ;;
+            -*)    die "build: unknown option $1" ;;
+            *.xdc) xdcs+=("$(abspath "$1")"); shift ;;
+            *)     [[ -f "$1" ]] || die "no such file: $1"; srcs+=("$(abspath "$1")"); shift ;;
+        esac
+    done
+    ((${#srcs[@]})) || die "build: no source files given"
+    ((${#xdcs[@]})) || die "build: need a constraints file (*.xdc)"
+    [[ -n "$top" ]] || top="$(guess_top "${srcs[@]}")"
+    [[ "$fp" == auto ]] && { uses_okhost "${srcs[@]}" && fp=1 || fp=0; }
+    if ((fp)); then
+        # The encrypted netlists must be read before any file that leaves
+        # `default_nettype none in effect (okLibrary.v does, and so may user
+        # code), otherwise they fail with "Error generated from encrypted envelope".
+        local used=(okCoreHarness)
+        for m in okWireIn okWireOut okTriggerIn okTriggerOut \
+                 okPipeIn okPipeOut okBTPipeIn okBTPipeOut; do
+            grep -qw "$m" "${srcs[@]}" && used+=("$m")
+        done
+        used+=(okLibrary)
+        info "including FrontPanel HDL: ${used[*]}"
+        local fpsrcs=()
+        for m in "${used[@]}"; do fpsrcs+=("$FP_HDL_DIR/$m.v"); done
+        srcs=("${fpsrcs[@]}" "${srcs[@]}")
+    fi
+    out="$(abspath "${out:-build/$top}")"
+    mkdir -p "$out"
+    rm -f "$out/$top.bit"
+
+    load_vivado
+    info "building $top for $XEM_PART -> $out"
+    (cd "$out" && vivado -mode batch -nojournal -log vivado.log -notrace \
+        -source "$CONFIG_DIR/build.tcl" \
+        -tclargs "$top" "$XEM_PART" "$out" "$jobs" "${srcs[*]}" "${xdcs[*]}") \
+        | grep -E '^(ERROR|CRITICAL WARNING|XEM:)' || true
+    [[ -f "$out/$top.bit" ]] || die "build failed, see $out/vivado.log"
+    info "bitfile: $out/$top.bit"
+    BUILT_BIT="$out/$top.bit"
+}
+
+# ---------------------------------------------------------------------------
+run_fp_python() {
+    PYTHONPATH="$FP_API_DIR${PYTHONPATH:+:$PYTHONPATH}" \
+        python3 "$CONFIG_DIR/program.py" "$@"
+}
+
+# Resolve PROJ -> PROJ/build/TOP.bit (or the only .bit there).
+project_bitfile() {
+    load_project "$1"
+    local bits=()
+    if [[ -n "$TOP" ]]; then
+        bits=("$PROJ_DIR/build/$TOP.bit")
+    else
+        shopt -s nullglob; bits=("$PROJ_DIR"/build/*.bit); shopt -u nullglob
+    fi
+    ((${#bits[@]} == 1)) && [[ -f "${bits[0]}" ]] || die "no bitfile in $PROJ_DIR/build (run: xem build $1)"
+    echo "${bits[0]}"
+}
+
+cmd_program() {
+    local args=() target=""
+    while (($#)); do
+        case "$1" in
+            -serial) args+=(-serial "$2"); shift 2 ;;
+            *) target="$1"; shift ;;
+        esac
+    done
+    [[ -n "$target" ]] || die "usage: xem program PROJ|file.bit [-serial SN]"
+    [[ -d "$target" ]] && target="$(project_bitfile "$target")"
+    run_fp_python program "${args[@]}" "$target"
+}
+
+cmd_deploy() {
+    (($#)) && [[ -d "$1" ]] || die "usage: xem deploy PROJ [-serial SN]"
+    local proj="$1"; shift
+    BUILT_BIT=""
+    cmd_build "$proj"
+    run_fp_python program "$@" "$BUILT_BIT"
+}
+
+cmd_clean() {
+    (($#)) && [[ -d "$1" ]] || die "usage: xem clean PROJ"
+    rm -rf "$1/build" "$1/sim_build"
+    info "cleaned $1"
+}
+
+cmd_list()  { run_fp_python list "$@"; }
+cmd_clear() { run_fp_python clear "$@"; }
+
+# ---------------------------------------------------------------------------
+(($#)) || usage 1
+sub="$1"; shift
+case "$sub" in
+    new)     cmd_new "$@" ;;
+    sim)     cmd_sim "$@" ;;
+    build)   cmd_build "$@" ;;
+    program) cmd_program "$@" ;;
+    deploy)  cmd_deploy "$@" ;;
+    clean)   cmd_clean "$@" ;;
+    list)    cmd_list "$@" ;;
+    clear)   cmd_clear "$@" ;;
+    -h|--help|help) usage ;;
+    *) die "unknown command '$sub' (new|sim|build|program|deploy|clean|list|clear)" ;;
+esac

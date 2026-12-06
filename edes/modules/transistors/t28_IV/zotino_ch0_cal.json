@@ -1,0 +1,8 @@
+{
+ "gain": 1.0004456294796078,
+ "offset": -0.00452798475660052,
+ "residual_rms": 9.596255853304424e-05,
+ "date": "1107_192005",
+ "channel": 0,
+ "meter": "Keithley 2701 on the gate"
+}

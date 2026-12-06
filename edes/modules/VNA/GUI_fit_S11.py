@@ -22,8 +22,8 @@ import matplotlib.pyplot as plt
 big_plt_font()
 warnings.filterwarnings('once')
 
-filename = 'resonator_RT_20260928_145325.csv'
-folder_path = r'/home/electron/edes/edes/modules/VNA/resonator'
+filename = 'vna-sweep_Helical_resonator_PCB_resonator_benchtop_test_RT_2026-11-02-15020.csv'
+folder_path = r'/home/electron/data/edes_repo_data_12062026/edes/modules/VNA/Helical_resonator_PCB_grounding_coil_coupling'
 def plot_S11_fit(f, complex_data): 
     port1 = circuit.reflection_port()
     port1.add_data(f,complex_data)

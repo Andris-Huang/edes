@@ -25,7 +25,11 @@ Usage (notebook / interactive)::
 
 Keys, while the plot window has focus::
 
-    s           save the current (averaged) trace as CSV + .json sidecar
+    s / Save    record the current (averaged) trace: a dialog asks for the instrument (DUT), port coupling,
+                hot-end connection, conditions; data -> /home/electron/data/VNA_data/artiq_<RID>_<time>/,
+                an ARTIQ run (VNARecord) + run_db entry, and a measurement entry in
+                setup_configs/components/<instrument>.json (see vna_record.py)
+    w           quick save: CSV + .json sidecar in --save-dir (no RID, no instrument)
     h / c       hold the current trace as a dashed reference / clear it
     r           reset the averaging buffer
     a           rescale the y axes to the current trace (overrides --ylim once)
@@ -39,6 +43,9 @@ Keys, while the plot window has focus::
 
 The saved CSV has the ``S11, S21, freq`` columns used everywhere else in this
 directory, so ``VNA_utils`` and the ``GUI_fit_*`` scripts can read it directly.
+
+The same viewer with buttons (calibration file, range, scale, mode, Save) is the ARTIQ dashboard applet
+``vna_live`` (artiq/src/artiq/applets/vna_live.py, VNA via ``vna_stream.py`` in env e).
 """
 
 from __future__ import annotations
@@ -56,7 +63,6 @@ import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import pynanovna
 from scipy.optimize import curve_fit
 
 from edes.utils.plotting import big_plt_font
@@ -222,6 +228,54 @@ def q_from_fit(ql, m, coupling="under"):
     return qc, qi
 
 
+def fit_summary(fit, f0_rough, ql_rough, depth, coupling):
+    """dict of the live fit for saving (vna_record meta.json / the ARTIQ datasets)."""
+    out = {"f0_rough_Hz": float(f0_rough), "Ql_rough": ql_rough, "depth_dB": float(depth),
+           "coupling_branch": coupling,
+           "method": "|S11| magnitude fit (live_sparam.fit_s11_magnitude); Qc/Qi need the assumed branch"}
+    if fit is not None:
+        f0, ql, m, amp = fit
+        qc, qi = q_from_fit(ql, m, coupling)
+        out.update({"f0_Hz": f0, "Ql": ql, "Qc": qc, "Qi": qi, "m": m, "amp": amp})
+    else:
+        out.update({"f0_Hz": None, "Ql": None, "Qc": None, "Qi": None})
+    return out
+
+
+def console_choices(snap, instrument=None):
+    """Terminal fallback of the Save dialog (no Qt backend)."""
+    from edes.modules.VNA import vna_record as R
+    opts = R.load_options()
+    last = opts["last"]
+    names = [n for n, _, _ in R.list_components()]
+
+    def pick(label, items, default):
+        print(f"{label}:  " + "  ".join(f"[{i}] {x}" for i, x in enumerate(items)) + "   (or type a new one)")
+        a = input(f"  > [{default or ''}] ").strip()
+        if not a:
+            return default
+        return items[int(a)] if a.isdigit() and int(a) < len(items) else a
+
+    inst = pick("Instrument", names, instrument or last.get("instrument"))
+    if inst and inst not in names:
+        R.new_component(inst, input(f"  kind of the new instrument {R.KINDS} > ").strip() or "other")
+    hot = pick("Hot end", opts["hot_end"], last.get("hot_end"))
+    target = None
+    if hot and hot.lower() != "open":
+        target = input(f"  connected to (component JSON / folder) [{last.get('hot_end_target') or ''}] > "
+                       ).strip() or last.get("hot_end_target")
+    return {
+        "instrument": inst,
+        "params": [p.strip() for p in (input(f"Measured [{','.join(snap['params_shown'])}] > ").strip()
+                                       or ",".join(snap["params_shown"])).split(",") if p.strip()],
+        "port_coupling": pick("Port coupling", opts["port_coupling"], last.get("port_coupling")),
+        "hot_end": hot, "hot_end_target": target,
+        "conditions": input(f"Conditions [{last.get('conditions') or ''}] > ").strip() or last.get("conditions", ""),
+        "notes": input("Notes > ").strip(),
+        "update_measured": bool((snap.get("fit") or {}).get("f0_Hz")),
+    }
+
+
 def fmt_q(q):
     if q is None or not np.isfinite(q):
         return "     n/a"
@@ -276,6 +330,7 @@ class LiveSparam:
         ylim_phase=None,
         coupling="under",
         vna_index=0,
+        instrument=None,
     ):
         self.start = float(start)
         self.stop = float(stop)
@@ -288,6 +343,8 @@ class LiveSparam:
         self.save_dir = save_dir
         self.name = name
         self.show = tuple(s.upper() for s in show)
+
+        import pynanovna   # lazy: the dashboard applet (artiq env) imports the helpers below without it
 
         self.vna = pynanovna.VNA(vna_index=vna_index, logging_level="critical")
         # pynanovna returns a half-built object (no .vna) when it finds nothing,
@@ -303,12 +360,17 @@ class LiveSparam:
         self.cal_path = cal or pick_calibration(self.start, self.stop)
         self.cal_lo, self.cal_hi, self.cal_points = cal_file_range(self.cal_path)
         self.vna.load_calibration(self.cal_path)
+        self._wrap_raw_capture()
         print(
             f">>> Calibration: {os.path.basename(self.cal_path)}  "
             f"({self.cal_lo/1e6:.3f}-{self.cal_hi/1e6:.3f} MHz, {self.cal_points} pts)"
         )
         self._check_cal_range()
 
+        self.instrument = instrument
+        self.vna_index = vna_index
+        self._last_raw = (None, None)
+        self._last_fit = {}
         self.buffer = deque(maxlen=self.avg)
         self.freq = None
         self.s11 = None
@@ -318,6 +380,20 @@ class LiveSparam:
         self._closed = False
         self._last_update = None
         self._rate = float("nan")
+
+    def _wrap_raw_capture(self):
+        """Keep the uncorrected sweep next to the corrected one: pynanovna corrects inside stream(), so its
+        _apply_calibration is wrapped to remember its input (saved as raw_*_sweeps)."""
+        orig = getattr(self.vna, "_apply_calibration", None)
+        if orig is None or getattr(orig, "_edes_raw", False):
+            return
+
+        def wrapped(raw_s11, raw_s21, frequencies):
+            self._last_raw = (np.array(raw_s11, dtype=complex), np.array(raw_s21, dtype=complex))
+            return orig(raw_s11, raw_s21, frequencies)
+
+        wrapped._edes_raw = True
+        self.vna._apply_calibration = wrapped
 
     # -- sweep handling ---------------------------------------------------- #
     def _check_cal_range(self):
@@ -397,12 +473,16 @@ class LiveSparam:
         self.status = self.fig.text(0.01, 0.99, "", fontsize=11, va="top", family="monospace")
         self.fig.text(
             0.01, 0.005,
-            f"cal: {os.path.basename(self.cal_path)}   |   keys:  s save   h hold ref   c clear ref   "
+            f"cal: {os.path.basename(self.cal_path)}   |   keys:  s save (RID)   w quick csv   h hold ref   c clear ref   "
             "r reset avg   a autoscale   l fixed ylim   p phase unwrap   k coupling   "
             "f centre   z/x zoom   left/right shift   q quit",
             fontsize=10, va="bottom", color="0.35",
         )
         self.fig.tight_layout(rect=(0, 0.03, 1, 0.91))
+        from matplotlib.widgets import Button
+        self.save_button = Button(self.fig.add_axes([0.905, 0.935, 0.085, 0.05]), "Save",
+                                  color="#d9ead3", hovercolor="#b6d7a8")
+        self.save_button.on_clicked(lambda _evt: self.save_record())
 
         self.fig.canvas.mpl_connect("key_press_event", self._on_key)
         self.fig.canvas.mpl_connect("close_event", lambda _evt: setattr(self, "_closed", True))
@@ -419,6 +499,8 @@ class LiveSparam:
             self._closed = True
             plt.close(self.fig)
         elif key == "s":
+            self.save_record()
+        elif key == "w":
             self.save()
         elif key == "h" and self.freq is not None:
             self.ref = (self.freq.copy(), self.s11.copy(), self.s21.copy())
@@ -514,6 +596,7 @@ class LiveSparam:
         else:
             f0, ql, qc, qi = f0_rough, ql_rough, None, None
             self.fit_line.set_data([], [])
+        self._last_fit = fit_summary(fit, f0_rough, ql_rough, depth, self.coupling)
 
         self.ax_mag.set_xlim(f_mhz[0], f_mhz[-1])
         if self._autoscale:
@@ -539,6 +622,48 @@ class LiveSparam:
         )
 
     # -- saving ------------------------------------------------------------ #
+    def snapshot(self):
+        """Everything vna_record needs, frozen at the moment Save is clicked."""
+        if self.freq is None:
+            return None
+        sweeps = list(self.buffer)
+        raw_ok = all(b[2] is not None and len(b[2]) == len(self.freq) for b in sweeps)
+        try:
+            info = self.vna.info()
+        except Exception:
+            info = None
+        return {
+            "freq": self.freq.copy(), "s11": self.s11.copy(), "s21": self.s21.copy(),
+            "s11_sweeps": np.array([b[0] for b in sweeps]), "s21_sweeps": np.array([b[1] for b in sweeps]),
+            "raw_s11_sweeps": np.array([b[2] for b in sweeps]) if raw_ok else None,
+            "raw_s21_sweeps": np.array([b[3] for b in sweeps]) if raw_ok else None,
+            "start": self.start, "stop": self.stop, "points": self.points,
+            "averages": len(sweeps), "avg_requested": self.avg,
+            "cal_path": os.path.abspath(self.cal_path), "cal_lo": self.cal_lo, "cal_hi": self.cal_hi,
+            "cal_points": self.cal_points, "fit": dict(self._last_fit), "params_shown": list(self.show),
+            "vna_info": info, "source": "live_sparam.py (vna_index %d)" % self.vna_index,
+        }
+
+    def save_record(self, choices=None):
+        """Save button: ask what was measured (dialog), then data folder + ARTIQ run + instrument JSON.
+        ``choices`` (dict as vna_save_dialog.SaveDialog.choices) skips the dialog. Returns the record result."""
+        snap = self.snapshot()
+        if snap is None:
+            print("!!! Nothing to save yet.")
+            return None
+        from edes.modules.VNA import vna_record
+        if choices is not None:
+            return vna_record.record(snap, choices)
+        if "qt" in matplotlib.get_backend().lower():
+            from edes.modules.VNA import vna_save_dialog
+            parent = None
+            try:
+                parent = self.fig.canvas.manager.window
+            except AttributeError:
+                pass
+            return vna_save_dialog.ask_and_record(snap, parent, self.instrument)
+        return vna_record.record(snap, console_choices(snap, self.instrument))
+
     def save(self, filename=None):
         """Write the current averaged trace to CSV (+ a .json metadata sidecar)."""
         if self.freq is None:
@@ -604,7 +729,9 @@ class LiveSparam:
         if self.freq is None or len(freq) != len(self.freq) or not np.allclose(freq, self.freq):
             self.buffer.clear()
             self.freq = freq
-        self.buffer.append((s11, s21))
+        raw11, raw21 = self._last_raw
+        self._last_raw = (None, None)
+        self.buffer.append((s11, s21, raw11, raw21))
         # Coherent (complex) average over the last `avg` sweeps.
         self.s11 = np.mean([b[0] for b in self.buffer], axis=0)
         self.s21 = np.mean([b[1] for b in self.buffer], axis=0)
@@ -625,7 +752,7 @@ class LiveSparam:
 
 def live_sparam(start, stop, points=301, cal=None, avg=1, save_dir=".", name="live",
                 show=("S11", "S21"), ylim=None, ylim_phase=None, coupling="under",
-                vna_index=0):
+                vna_index=0, instrument=None):
     """Open the live viewer and block until the window is closed.
 
     Frequencies are in Hz.  Returns the :class:`LiveSparam` object, whose
@@ -633,7 +760,7 @@ def live_sparam(start, stop, points=301, cal=None, avg=1, save_dir=".", name="li
     """
     live = LiveSparam(start, stop, points=points, cal=cal, avg=avg, save_dir=save_dir,
                       name=name, show=show, ylim=ylim, ylim_phase=ylim_phase,
-                      coupling=coupling, vna_index=vna_index)
+                      coupling=coupling, vna_index=vna_index, instrument=instrument)
     live.run()
     return live
 
@@ -661,6 +788,8 @@ def main():
                         help="coupling branch assumed when turning the fitted Ql and depth into "
                              "Qc and Qi; magnitude data cannot tell the two apart (default: under)")
     parser.add_argument("--vna-index", type=int, default=0, help="which NanoVNA to use if several are connected")
+    parser.add_argument("--instrument", default=None,
+                        help="instrument preselected in the Save dialog (setup_configs/components/<name>.json)")
     args = parser.parse_args()
 
     print(f">>> Plotting backend: {use_interactive_backend()}")
@@ -677,6 +806,7 @@ def main():
         ylim_phase=args.ylim_phase,
         coupling=args.coupling,
         vna_index=args.vna_index,
+        instrument=args.instrument,
     )
 
 

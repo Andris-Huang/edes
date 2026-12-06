@@ -395,7 +395,97 @@ class RigolAWGSweep(Sequence):
         return {}
     
 
-class RFPowerSweepAWG(RFPowerSweepVolLinTipSwitched): 
+class RigolAWGTriggeredDip(Sequence):
+    """
+    Hardware-triggered power dip through the ZX73-2500+ variable attenuator.
+
+    The AWG idles at V_hold (minimum attenuation = nominal RF power). On each
+    edge at its external trigger input it plays one waveform and returns to
+    V_hold until the next trigger:
+
+        V_hold --(t_down)--> V_dip --(t_dwell)--> V_dip --(t_up)--> V_hold
+
+    profile 'linear_V' ramps the control voltage linearly; 'linear_dB' ramps
+    linearly in (datasheet) attenuation instead, i.e. linearly in dBm.
+
+    With staircase=[V1, V2, ...] it instead plays V_hold, V1, V2, ..., V_hold,
+    t_step per level, which maps the attenuation curve in situ from one trigger.
+    """
+    V_MIN, V_MAX = 0.0, 10.0      # DG4062 HighZ output limits used here (ZX73 control: 0..17 V)
+
+    def __init__(self, name='RigolAWGTriggeredDip',
+                 V_hold=6.5, V_dip=3.15, t_down=5e-3, t_dwell=0.0, t_up=5e-3,
+                 profile='linear_V', v_supply=3, n_points=2000,
+                 staircase=None, t_step=1e-3,
+                 trigger_source='EXTernal', slope='POSitive', load='INFinity',
+                 AWG=None, channel=None, log_callback=print, **kwargs):
+        super().__init__(name, saving_dir=None, log_callback=log_callback, **kwargs)
+        self.V_hold, self.V_dip = self._clip(V_hold), self._clip(V_dip)
+        self.t_down, self.t_dwell, self.t_up = t_down, t_dwell, t_up
+        self.profile = profile
+        self.v_supply = v_supply
+        self.n_points = int(n_points)
+        self.staircase = None if staircase is None else [self._clip(v) for v in staircase]
+        self.t_step = t_step
+        self.trigger_source, self.slope, self.load = trigger_source, slope, load
+        self.AWG = AWG
+        self.channel = channel if channel is not None else AWG.channel
+
+    def _clip(self, v):
+        vc = min(max(float(v), self.V_MIN), self.V_MAX)
+        if vc != v:
+            self.log_callback(f">>> WARNING AWG level {v} V clipped to {vc} V")
+        return vc
+
+    @property
+    def period(self):
+        if self.staircase is not None:
+            return (len(self.staircase) + 2) * self.t_step
+        return self.t_down + self.t_dwell + self.t_up
+
+    def waveform(self):
+        """(t [s], V) of one played period; t[0] = trigger, V[0] = V[-1] = V_hold."""
+        if self.staircase is not None:
+            levels = [self.V_hold] + list(self.staircase) + [self.V_hold]
+            per = max(2, self.n_points // len(levels))
+            v = np.repeat(levels, per)
+        else:
+            # time -> fraction of the dip depth: 0 at hold, 1 at the bottom
+            t = np.linspace(0, self.period, self.n_points)
+            x = np.interp(t, [0, self.t_down, self.t_down + self.t_dwell, self.period],
+                          [0, 1, 1, 0])
+            if self.profile == 'linear_dB':
+                a0 = var_attn_utils.zx73_attn_db(self.V_hold, self.v_supply)
+                a1 = var_attn_utils.zx73_attn_db(self.V_dip, self.v_supply)
+                v = var_attn_utils.zx73_vctrl(a0 + (a1 - a0) * x, self.v_supply)
+            else:
+                v = self.V_hold + (self.V_dip - self.V_hold) * x
+            v[0] = v[-1] = self.V_hold
+        return np.arange(len(v)) * self.period / len(v), np.asarray(v, float)
+
+    def configure(self):
+        """Load the waveform and the trigger set-up; output state unchanged."""
+        _, v = self.waveform()
+        errs = self.AWG.configure_triggered_arb(v, self.period, channel=self.channel,
+                                                trigger_source=self.trigger_source,
+                                                slope=self.slope, load=self.load)
+        for e in errs:
+            self.log_callback(f">>> WARNING AWG SCPI error: {e}")
+        return errs
+
+    def arm(self):
+        self.AWG.output_on(self.channel)
+
+    def disarm(self):
+        self.AWG.output_off(self.channel)
+
+    def run(self):
+        """Software trigger (only fires with trigger_source='MANual')."""
+        self.AWG.fire_burst()
+        return {}
+
+
+class RFPowerSweepAWG(RFPowerSweepVolLinTipSwitched):
     def __init__(self, name='RFPowerSweepAWG', saving_dir=None,
                  P_min_dBm=-10, P_max_dBm =0, P_hold_dBm=-9,
                  ramp_time=0.1, hold_time=0.05,

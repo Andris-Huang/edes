@@ -23,7 +23,7 @@ big_plt_font()
 warnings.filterwarnings('once')
 
 filename = '3layer_trap_drive_wire_fixed_warmed_20260922_163835.csv'
-folder_path = r'/home/electron/edes/edes/modules/VNA/3layer_trap_drive'
+folder_path = r'/home/electron/data/edes_repo_data_12062026/edes/modules/VNA/3layer_trap_drive'
 def plot_S11_fit(f, complex_data): 
     port1 = circuit.reflection_port()
     port1.add_data(f,complex_data)

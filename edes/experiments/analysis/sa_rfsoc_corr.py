@@ -52,6 +52,29 @@ import numpy as np
 RESULTS_ROOT = os.environ.get(
     "ARTIQ_RESULTS", "/home/electron/artiq/experiment/artiq-master/results")
 RFSOC_DATA_ROOT = os.environ.get("RFSOC_DATA", "/home/electron/data/RFSoc_data")
+# older RFSoC sessions moved off the PC (LaCie backup, 2026-11-20); searched after RFSOC_DATA_ROOT
+# when a run's fetch dir is not where it was recorded. RFSOC_DATA_BACKUP may list several
+# folders separated by os.pathsep (":").
+RFSOC_DATA_BACKUP = os.environ.get("RFSOC_DATA_BACKUP", "/media/electron/LaCie/experiment/RFSoc_data")
+
+
+def _npz_sizes(d):
+    """{name: size} of the event_*.npz in folder d ({} when unreadable)"""
+    out = {}
+    try:
+        for e in os.scandir(d):
+            if e.name.endswith(".npz"):
+                out[e.name] = e.stat().st_size
+    except OSError:
+        pass
+    return out
+
+
+def rfsoc_data_roots():
+    """[RFSOC_DATA_ROOT, backup folders...]: every folder that may hold RFSoC session dirs (a
+    backup drive that is not mounted is simply skipped)"""
+    roots = [RFSOC_DATA_ROOT] + [r for r in RFSOC_DATA_BACKUP.split(os.pathsep) if r]
+    return [r for i, r in enumerate(roots) if r not in roots[:i] and os.path.isdir(r)]
 # for reconstructing the feedback-pulse envelope from rfsoc_pulse_spec --
 # pulse_sequence.py (PulseSpec) lives in rfsoc_board_only, not image_current itself
 ARTIQ_MODULES = os.environ.get(
@@ -85,7 +108,8 @@ def _parse_style(linestyle, marker):
 
 def _pulse_waveform(run, n=6000, offset_us=None):
     """(t_us, drive_frac) of the programmed feedback pulse on the DDR4 capture
-    axis (t=0 = crossing), from ``rfsoc_pulse_spec``. Uses
+    axis (t=0 = crossing; a DDR4-ring record's pre-trigger part,
+    :func:`trigger_time_s`, is added), from ``rfsoc_pulse_spec``. Uses
     ``pulse_sequence.PulseSpec`` if importable. ``None`` when there is no pulse
     (voltage 0 / no spec). ``offset_us`` overrides the crossing->RF latency."""
     spec = run["rfsoc"].get("rfsoc_pulse_spec")
@@ -95,6 +119,7 @@ def _pulse_waveform(run, n=6000, offset_us=None):
         return None
     st = run["rfsoc"].get("rfsoc_status") or {}
     off = float(st.get("crossing_to_pulse_us", 4.6) if offset_us is None else offset_us)
+    off += trigger_time_s(run) * 1e6
     try:
         import sys
         if ARTIQ_MODULES not in sys.path:
@@ -123,10 +148,61 @@ def _pulse_waveform(run, n=6000, offset_us=None):
 # --------------------------------------------------------------------------- #
 #  loading
 # --------------------------------------------------------------------------- #
+RUN_DB = ("/home/electron/artiq/experiment/artiq-master/repository/experiment_sequences/"
+          "image_current/run_db.py")
+_RUN_DB_MOD = []
+# True: a RID missing from the index triggers run_db.update() (writes the index). The ft_browser sets
+# this False and updates only on its "index" button (run_db_update()); unindexed RIDs then fall back to
+# the directory walk in _find_h5.
+RUN_DB_AUTO_UPDATE = True
+
+
+def _run_db_mod():
+    """the run_db module (loaded once), None when unavailable"""
+    if not _RUN_DB_MOD:
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("run_db", RUN_DB)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _RUN_DB_MOD.append(mod)
+        except Exception:
+            _RUN_DB_MOD[:] = [None]
+    return _RUN_DB_MOD[0]
+
+
+def _run_db_h5(rid):
+    """results .h5 of a RID from the run index (run_db.py), None when unavailable"""
+    try:
+        mod = _run_db_mod()
+        if mod is None:
+            return None
+        return mod.h5_path(rid, auto_update=RUN_DB_AUTO_UPDATE)
+    except Exception:
+        return None
+
+
+def run_db_update():
+    """index new / changed .h5 files now (run_db.update); returns (n reindexed, n in index)"""
+    mod = _run_db_mod()
+    if mod is None:
+        raise RuntimeError("run_db.py not loadable: %s" % RUN_DB)
+    n = mod.update(figures=False)
+    c = mod.connect()
+    try:
+        total = c.execute("SELECT count(*) FROM runs").fetchone()[0]
+    finally:
+        c.close()
+    return n, total
+
+
 def _find_h5(rid) -> str:
     if isinstance(rid, str) and rid.endswith(".h5"):
         return rid
     rid = int(rid)
+    h = _run_db_h5(rid)                 # run index (fast); falls back to the directory walk
+    if h is not None:
+        return h
     hits = glob.glob(f"{RESULTS_ROOT}/**/{rid:09d}-*.h5", recursive=True)
     if not hits:
         raise FileNotFoundError(f"no results .h5 for RID {rid} under {RESULTS_ROOT}")
@@ -141,6 +217,66 @@ def _ds(f, key, default=None):
     if isinstance(v, bytes):
         return v.decode()
     return v
+
+
+TIP_BG_MARGIN_V = 30.0        # tip_hv_safe.MIN_MARGIN: background CH3 = CH1 - 30 V
+
+
+def tip_levels(run, background=None):
+    """the tip levels of a run: ``(applied_on, applied_off, trap_on, trap_off, source)`` [V].
+
+    trap_on / trap_off = what a TRAP run with these arguments applies (FET_V_nominal, FET_V_nominal - V_off_change).
+    applied_on / applied_off = what THIS run applied (Rigol CH1 before / CH3 during the tip-off TTL): the h5 datasets
+    ``tip_hv_V_on`` / ``tip_hv_V_off`` when stored, else the rule of ``_TipHVSwitch.tip_hv_targets`` (background:
+    CH1 = trap_off, CH3 = trap_off - 30 V, so the tip never reaches the emitting level). ``background`` overrides
+    ``is_background`` (planned runs: the stored datasets are then ignored)."""
+    a = run.get("args") or {}
+    v_on, d_off = a.get("FET_V_nominal"), a.get("V_off_change")
+    trap_on = float(v_on) if v_on is not None else None
+    trap_off = (trap_on - float(d_off)) if (trap_on is not None and d_off is not None) else None
+    bg = bool(a.get("is_background")) if background is None else bool(background)
+    h5 = run.get("h5")
+    if background is None and h5 and os.path.exists(h5):
+        try:
+            import h5py
+            with h5py.File(h5, "r") as f:
+                ds = f.get("datasets")
+                if ds is not None and "tip_hv_V_on" in ds and "tip_hv_V_off" in ds:
+                    return (float(ds["tip_hv_V_on"][()]), float(ds["tip_hv_V_off"][()]), trap_on, trap_off,
+                            "h5 tip_hv_V_on/off")
+        except OSError:
+            pass
+    if bg:
+        on = trap_off
+        off = max(trap_off - TIP_BG_MARGIN_V, 0.0) if trap_off is not None else None
+    else:
+        on, off = trap_on, trap_off
+    return on, off, trap_on, trap_off, "computed from the arguments"
+
+
+def run_kind(run):
+    """is this a BACKGROUND run (``is_background``: tip held at the trap OFF level, no electrons expected) or a
+    trap run? -> ``{"background", "kind" ("background" / "trap"), "tip_on_V", "tip_off_V" (applied),
+    "tip_trap_on_V", "tip_trap_off_V", "tag" (short, for labels: "BG" / ""), "desc" (one line)}``. Cached on the
+    run dict."""
+    if isinstance(run, dict) and "_run_kind" in run:
+        return run["_run_kind"]
+    a = run.get("args") or {}
+    bg = bool(a.get("is_background"))
+    on, off, ton, toff, _ = tip_levels(run)
+
+    def _v(x):
+        return "?" if x is None else f"{x:g}"
+    if bg:
+        desc = (f"BACKGROUND: tip held {_v(on)} V (TTL -> {_v(off)} V), trap ON {_v(ton)} V never applied: "
+                f"no electrons expected")
+    else:
+        desc = f"trap run: tip {_v(on)} V (emitting) until the tip-off TTL, then {_v(off)} V"
+    k = {"background": bg, "kind": "background" if bg else "trap", "tip_on_V": on, "tip_off_V": off,
+         "tip_trap_on_V": ton, "tip_trap_off_V": toff, "tag": "BG" if bg else "", "desc": desc}
+    if isinstance(run, dict):
+        run["_run_kind"] = k
+    return k
 
 
 def _read_jsonl(path):
@@ -158,64 +294,107 @@ def _read_jsonl(path):
     return rows
 
 
+_H5_BAD_NOTED = set()
+
+
+def _rfsoc_only_run(run, rid, h5, err):
+    """fill ``run`` for a run whose ARTIQ .h5 cannot be opened (e.g. RID 12641, truncated):
+    the RFSoC session folder (artiq_<rid>_*, any data root) is all there is, no ARTIQ arguments
+    or SA data. ``run["h5_unreadable"]`` holds the error."""
+    import glob
+    import time as _time
+    if rid not in _H5_BAD_NOTED:
+        _H5_BAD_NOTED.add(rid)
+        print(f"RID {rid}: ARTIQ result file unreadable ({err}); using the RFSoC data only "
+              "(no ARTIQ arguments)")
+    dirs = []
+    for root in rfsoc_data_roots():
+        dirs += sorted(glob.glob(os.path.join(root, f"artiq_{int(rid)}_*")))
+    fd = dirs[0] if dirs else ""
+    name = os.path.basename(fd)
+    try:
+        t0 = _time.mktime(_time.strptime("_".join(name.split("_")[2:4]), "%Y%m%d_%H%M%S"))
+    except ValueError:
+        t0 = None
+    run.update(rid=int(rid), artiq_start_time=t0, artiq_run_time=None,
+               h5_mtime=os.path.getmtime(h5), args={}, h5_unreadable=str(err),
+               sa_swt=0.1, p_thresh=-np.inf, sa_x=np.zeros(0), sa_run_t0_wall=None, sa_reps=[])
+    rf = {k: None for k in ("rfsoc_v_thresh", "rfsoc_event_count", "rfsoc_events_saved",
+                            "rfsoc_missed", "rfsoc_mr_snapshots", "rfsoc_crossings_total",
+                            "rfsoc_revivals", "rfsoc_pulse_fired", "rfsoc_pps",
+                            "rfsoc_last_event_npz", "rfsoc_calibration", "rfsoc_status",
+                            "rfsoc_pulse_spec")}
+    rf.update(rfsoc_session_id=name or None, rfsoc_fetch_dir=fd or None)
+    for k in ("crossing_t_s", "crossing_amp", "last_trace_us", "last_trace_mag",
+              "last_trace_mag_lo", "last_trace_mag_mean"):
+        rf[k] = np.zeros(0)
+    run["rfsoc"] = rf
+
+
 def load_run(rid) -> dict:
     """Everything needed to correlate, as a dict."""
     import h5py
 
     h5 = _find_h5(rid)
     run = {"h5": h5, "rid": None}
-    with h5py.File(h5, "r") as f:
-        run["rid"] = int(f["rid"][()]) if "rid" in f else None
-        run["artiq_start_time"] = float(f["start_time"][()]) if "start_time" in f else None
-        run["artiq_run_time"] = float(f["run_time"][()]) if "run_time" in f else None
-        run["h5_mtime"] = os.path.getmtime(h5)
-        try:
-            run["args"] = json.loads(f["expid"][()]).get("arguments", {})
-        except Exception:
-            run["args"] = {}
-
-        # -- RFSoC summary datasets --
-        rf = {}
-        for k in ("rfsoc_session_id", "rfsoc_fetch_dir", "rfsoc_v_thresh",
-                  "rfsoc_event_count", "rfsoc_events_saved", "rfsoc_missed",
-                  "rfsoc_mr_snapshots", "rfsoc_crossings_total", "rfsoc_revivals",
-                  "rfsoc_pulse_fired", "rfsoc_pps", "rfsoc_last_event_npz"):
-            rf[k] = _ds(f, k)
-        for k in ("rfsoc_calibration", "rfsoc_status", "rfsoc_pulse_spec"):
-            v = _ds(f, k)
+    try:
+        f = h5py.File(h5, "r")
+    except OSError as e:                 # e.g. a result file ARTIQ never closed properly
+        f = None
+        _rfsoc_only_run(run, rid, h5, e)
+    if f is not None:
+        with f:
+            run["rid"] = int(f["rid"][()]) if "rid" in f else None
+            run["artiq_start_time"] = float(f["start_time"][()]) if "start_time" in f else None
+            run["artiq_run_time"] = float(f["run_time"][()]) if "run_time" in f else None
+            run["h5_mtime"] = os.path.getmtime(h5)
             try:
-                rf[k] = json.loads(v) if v else None
-            except (TypeError, json.JSONDecodeError):
-                rf[k] = v
-        rf["crossing_t_s"] = np.asarray(_ds(f, "rfsoc_crossing_t_s", []), float)
-        rf["crossing_amp"] = np.asarray(_ds(f, "rfsoc_crossing_amp", []), float)
-        rf["last_trace_us"] = np.asarray(_ds(f, "rfsoc_last_trace_us", []), float)
-        rf["last_trace_mag"] = np.asarray(_ds(f, "rfsoc_last_trace_mag", []), float)
-        rf["last_trace_mag_lo"] = np.asarray(_ds(f, "rfsoc_last_trace_mag_lo", []), float)
-        rf["last_trace_mag_mean"] = np.asarray(_ds(f, "rfsoc_last_trace_mag_mean", []), float)
-        run["rfsoc"] = rf
+                run["args"] = json.loads(f["expid"][()]).get("arguments", {})
+            except Exception:
+                run["args"] = {}
 
-        # -- SA traces per rep --
-        run["sa_swt"] = float(run["args"].get("SSA_SWT", 0.1))
-        run["p_thresh"] = float(run["args"].get("P_signal_threshold", -np.inf))
-        run["sa_x"] = np.asarray(_ds(f, "t_data", []), float)          # SA sweep axis
-        run["sa_run_t0_wall"] = _ds(f, "sa_run_t0_wall")
-        reps = []
-        n_rep = int(run["args"].get("N_repetition", 0)) or 200
-        for N in range(n_rep):
-            meas = _ds(f, f"all_meas_{N}")
-            if meas is None:
-                continue
-            meas = np.atleast_2d(np.asarray(meas, float))
-            if meas.size == 0 or meas.shape[-1] < 2:
-                continue
-            ts = np.asarray(_ds(f, f"time_stamps_{N}", []), float)
-            wall = np.asarray(_ds(f, f"sa_wall_{N}", []), float)
-            wall0 = np.asarray(_ds(f, f"sa_wall_start_{N}", []), float)   # ~= sweep start
-            reps.append({"rep": N, "traces": meas, "t_nominal": ts,
-                         "wall": wall if wall.size == meas.shape[0] else None,
-                         "wall_start": wall0 if wall0.size == meas.shape[0] else None})
-        run["sa_reps"] = reps
+            # -- RFSoC summary datasets --
+            rf = {}
+            for k in ("rfsoc_session_id", "rfsoc_fetch_dir", "rfsoc_v_thresh",
+                      "rfsoc_event_count", "rfsoc_events_saved", "rfsoc_missed",
+                      "rfsoc_mr_snapshots", "rfsoc_crossings_total", "rfsoc_revivals",
+                      "rfsoc_pulse_fired", "rfsoc_pps", "rfsoc_last_event_npz"):
+                rf[k] = _ds(f, k)
+            for k in ("rfsoc_calibration", "rfsoc_status", "rfsoc_pulse_spec"):
+                v = _ds(f, k)
+                try:
+                    rf[k] = json.loads(v) if v else None
+                except (TypeError, json.JSONDecodeError):
+                    rf[k] = v
+            rf["crossing_t_s"] = np.asarray(_ds(f, "rfsoc_crossing_t_s", []), float)
+            rf["crossing_amp"] = np.asarray(_ds(f, "rfsoc_crossing_amp", []), float)
+            rf["last_trace_us"] = np.asarray(_ds(f, "rfsoc_last_trace_us", []), float)
+            rf["last_trace_mag"] = np.asarray(_ds(f, "rfsoc_last_trace_mag", []), float)
+            rf["last_trace_mag_lo"] = np.asarray(_ds(f, "rfsoc_last_trace_mag_lo", []), float)
+            rf["last_trace_mag_mean"] = np.asarray(_ds(f, "rfsoc_last_trace_mag_mean", []), float)
+            run["rfsoc"] = rf
+
+            # -- SA traces per rep --
+            run["sa_swt"] = float(run["args"].get("SSA_SWT", 0.1))
+            run["p_thresh"] = float(run["args"].get("P_signal_threshold", -np.inf))
+            run["sa_x"] = np.asarray(_ds(f, "t_data", []), float)          # SA sweep axis
+            run["sa_run_t0_wall"] = _ds(f, "sa_run_t0_wall")
+            reps = []
+            n_rep = int(run["args"].get("N_repetition", 0)) or 200
+            for N in range(n_rep):
+                meas = _ds(f, f"all_meas_{N}")
+                if meas is None:
+                    continue
+                meas = np.atleast_2d(np.asarray(meas, float))
+                if meas.size == 0 or meas.shape[-1] < 2:
+                    continue
+                ts = np.asarray(_ds(f, f"time_stamps_{N}", []), float)
+                wall = np.asarray(_ds(f, f"sa_wall_{N}", []), float)
+                wall0 = np.asarray(_ds(f, f"sa_wall_start_{N}", []), float)   # ~= sweep start
+                reps.append({"rep": N, "traces": meas, "t_nominal": ts,
+                             "wall": wall if wall.size == meas.shape[0] else None,
+                             "wall_start": wall0 if wall0.size == meas.shape[0] else None})
+            run["sa_reps"] = reps
 
     # -- RFSoC session files from the fetch dir --
     # rfsoc_fetch_dir is written by the acquisition side only after the final
@@ -226,17 +405,41 @@ def load_run(rid) -> dict:
     # of silently loading an empty run.
     fd = run["rfsoc"].get("rfsoc_fetch_dir") or ""
     if not os.path.isdir(fd):
+        # also when the session was moved to a backup drive (rfsoc_data_roots)
         cands = []
-        if fd:
-            cands.append(os.path.join(RFSOC_DATA_ROOT, os.path.basename(fd.rstrip("/"))))
         sid = run["rfsoc"].get("rfsoc_session_id") or ""
-        if sid:
-            cands.append(os.path.join(RFSOC_DATA_ROOT, sid))
         last = run["rfsoc"].get("rfsoc_last_event_npz") or ""
         if last:
             cands.append(os.path.dirname(last))
+        for root in rfsoc_data_roots():
+            if fd:
+                cands.append(os.path.join(root, os.path.basename(fd.rstrip("/"))))
+            if sid:
+                cands.append(os.path.join(root, sid))
+            if last:
+                cands.append(os.path.join(root, os.path.basename(os.path.dirname(last))))
         fd = next((c for c in cands if os.path.isdir(c)), fd)
-        run["rfsoc"]["fetch_dir_recovered"] = bool(fd) and os.path.isdir(fd)
+        found = bool(fd) and os.path.isdir(fd)
+        rec = run["rfsoc"].get("rfsoc_fetch_dir") or ""
+        run["rfsoc"]["fetch_dir_recovered"] = found and not rec    # fetch dir never recorded
+        run["rfsoc"]["fetch_dir_moved"] = found and bool(rec)      # recorded, data moved (backup)
+    if fd and os.path.isdir(fd):
+        # the same session in several roots (e.g. being copied back from the backup drive):
+        # use the first COMPLETE copy, i.e. one holding every capture file any copy has, at
+        # full size; a partial copy is passed over until it has caught up
+        name = os.path.basename(fd.rstrip("/"))
+        copies = [fd] + [c for c in (os.path.join(r, name) for r in rfsoc_data_roots())
+                         if os.path.isdir(c) and os.path.realpath(c) != os.path.realpath(fd)]
+        if len(copies) > 1:
+            sizes = [_npz_sizes(c) for c in copies]
+            full = {}
+            for sz in sizes:
+                for k, v in sz.items():
+                    full[k] = max(full.get(k, 0), v)
+            ok = [c for c, sz in zip(copies, sizes) if all(sz.get(k) == v for k, v in full.items())]
+            if ok and ok[0] != fd:
+                fd = ok[0]
+                run["rfsoc"]["fetch_dir_moved"] = True
     run["rfsoc"]["fetch_dir"] = fd
     run["rfsoc"]["crossings"] = _read_jsonl(os.path.join(fd, "crossings.jsonl"))
     run["rfsoc"]["manifest"] = _read_jsonl(os.path.join(fd, "manifest.jsonl"))
@@ -863,15 +1066,96 @@ def _norm_run_specs(runs, noise=None, events=None, _cache=None):
     return out
 
 
+_EMPTY_NOTED = set()   # (rid, events) already reported by _select_events
+
+
 def _select_events(run, events=None):
     """the run's usable captures, optionally filtered to the event numbers in
-    ``events`` (an int or a list of them, as shown in the plot labels)."""
-    ev = [m for m in (run["rfsoc"].get("manifest") or [])
-          if m.get("capture") == "ok" and m.get("npz")]
+    ``events`` (an int or a list of them, as shown in the plot labels).
+
+    A capture whose ring-buffer gap covers the WHOLE record (``ring.gap_samples
+    >= n_samples``: the DDR4 was not read back for that crossing, the .npz is
+    all zeros) is dropped, with a one-time note per run — e.g. RID 12405
+    events 3, 6, 7, 9, 10.
+
+    A capture listed in the manifest whose .npz is not in the fetch dir (never fetched, e.g.
+    RID 12639 events 10-14), or is still arriving (uncompressed and shorter than 4 bytes per
+    sample), is dropped too, with a note."""
+    ev, empty, absent = [], [], []
+    fd = run["rfsoc"].get("fetch_dir") or ""
+    # uncompressed captures hold 2 x int16 per complex sample: a shorter file is still arriving
+    st = run["rfsoc"].get("rfsoc_status")
+    cfg = (st.get("config") if isinstance(st, dict) else None) or {}
+    compressed = bool(cfg.get("save_compressed", True))
+    for m in (run["rfsoc"].get("manifest") or []):
+        if m.get("capture") != "ok" or not m.get("npz"):
+            continue
+        pz = os.path.join(fd, m["npz"]) if fd else ""
+        if fd and (not os.path.isfile(pz) or (
+                not compressed and m.get("n_samples")
+                and os.path.getsize(pz) < 4 * int(m["n_samples"]))):
+            absent.append(_event_number(m["npz"]))      # not (fully) arrived yet
+            continue
+        ring = m.get("ring") if isinstance(m.get("ring"), dict) else {}
+        n, gap = m.get("n_samples"), ring.get("gap_samples")
+        if n and gap and int(gap) >= int(n):
+            empty.append(_event_number(m["npz"]))
+            continue
+        ev.append(m)
+    key = (run.get("rid"), tuple(empty))
+    if empty and key not in _EMPTY_NOTED:
+        _EMPTY_NOTED.add(key)
+        print(f"RID {run.get('rid')}: skipping empty capture(s) {empty} "
+              "(ring gap = whole record, no data)")
+    key = (run.get("rid"), "absent", tuple(absent))
+    if absent and key not in _EMPTY_NOTED:
+        _EMPTY_NOTED.add(key)
+        print(f"RID {run.get('rid')}: skipping capture(s) {absent} (in the manifest, but no "
+              f".npz in {fd})")
     if events is not None:
         want = {events} if isinstance(events, (int, np.integer)) else set(events)
         ev = [m for m in ev if _event_number(m.get("npz")) in want]
     return ev
+
+
+def trigger_time_s(run, m=None) -> float:
+    """Where the capture TRIGGER sits in a DDR4 record: seconds after its first
+    sample. The pulse sequence (drive) starts there; its first burst comes
+    ``pulse_initial_delay_us`` later.
+
+    * DDR4 ring captures (persist trigger, ``ddr4_ring``, from 2026-11-16) keep
+      ``ring_pre_us`` + the persistence time BEFORE the trigger, e.g. RIDs
+      12405-12435: 9 ms + 1 ms = 10.0 ms pre-trigger, 140 ms after; RID 12439:
+      50 ms before. Read per capture from the manifest's
+      ``ring.i_confirm_end`` (sample index of the confirmation = end of the
+      trigger pass, right before its sequence), so a changed ``ring_pre_us`` /
+      ``window_us`` / persist time is picked up with no code change. Without
+      the manifest entry: the run config's ``ring_pre_us`` + the effective
+      persistence time.
+    * Older captures (no ring) START at the trigger: 0.0.
+
+    ``m`` is a manifest entry or an event number; ``None`` = the run's first
+    capture that has the information."""
+    run = run if _is_run(run) else load_run(run)
+    rf = run.get("rfsoc") or {}
+    man = rf.get("manifest") or []
+    if m is not None and not isinstance(m, dict):
+        evs = [x for x in man if x.get("npz") and _event_number(x["npz"]) == int(m)]
+        m = evs[0] if evs else None
+    if m is None:
+        m = next((x for x in man if isinstance(x.get("ring"), dict)
+                  and x["ring"].get("i_confirm_end") is not None), None)
+    ring = (m or {}).get("ring")
+    if isinstance(ring, dict) and ring.get("i_confirm_end") is not None:
+        fs = float(ring.get("fs_mhz") or F_OUT_MHZ) * 1e6
+        return float(ring["i_confirm_end"]) / fs
+    st = rf.get("rfsoc_status") or {}
+    cfg = st.get("config") or {}
+    if cfg.get("ddr4_ring") and cfg.get("ring_pre_us") is not None:
+        ps = st.get("persist") or {}
+        pers = ps.get("persist_us_eff") or ps.get("requested_us") or cfg.get("persist_us") or 0.0
+        return (float(cfg["ring_pre_us"]) + float(pers)) * 1e-6
+    return 0.0
 
 
 def plot_ddr4_events_overlay(run, events=None, n_points=3000, decimation=None,

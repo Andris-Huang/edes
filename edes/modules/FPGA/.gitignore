@@ -1,0 +1,6 @@
+build/
+sim_build/
+.Xil/
+*.jou
+*.log
+*.str

@@ -764,7 +764,18 @@ class TankCircuitAbstractMatched(TankCircuit):
 class AnharmonicElectronCoupledTankWithMatch(Component): 
     def __init__(self, n, d, Qr, Qe, Z0, omega_0, omega_z, matching_loss,
                  m=m, e=e, Tr=4, Te=4, Ta=4, ZL=50,
+                 corr_amp=0, corr_phase=0, tilt_dB_per_MHz=0,
                  name='Electron'):
+        """
+        A damped (finite Qe) electron coupled to a parallel RLC tank circuit,
+        read out through a lossy match into an amplifier.
+
+        corr_amp, corr_phase : float
+            Amplitude and phase of the amplifier noise that is correlated with
+            the tank response (amplifier back-action seen through Hr). 0 = none.
+        tilt_dB_per_MHz : float
+            Linear gain slope of the readout chain about omega_0, in dB/MHz.
+        """
         super().__init__(name=name, n=n, d=d, Qe=Qe, Qr=Qr, Z0=Z0,
                          omega_0=omega_0, omega_z=omega_z, matching_loss=matching_loss,
                          Tr=Tr, Te=Te, Ta=Ta, ZL=ZL, m=m, e=e)
@@ -773,6 +784,9 @@ class AnharmonicElectronCoupledTankWithMatch(Component):
                                                     Tr, Ta, name)
         self.R, self.L, self.C = self.TankCircuit.get_RLC()
         self.r, self.l, self.c = self.Electron.get_rlc()
+        self.corr_amp = corr_amp
+        self.corr_phase = corr_phase
+        self.tilt = tilt_dB_per_MHz
         
     def Hr(self, omega):
         '''
@@ -780,40 +794,55 @@ class AnharmonicElectronCoupledTankWithMatch(Component):
         circuit, see Wineland 1975
         '''
         s = 1j*omega
-        s = 1j*omega
-        Zl = s*self.l
-        ZL = s*self.L
-        Zc = 1/(s*self.c)
-        ZC = 1/(s*self.C)
-        R = self.R
-        r = self.r
-        
-        Zlc = parallel( (Zl+Zc+r), parallel(ZL, ZC) )
-        return (Zlc / (Zlc+R))
+        Z_ele = self.r + s*self.l + 1/(s*self.c)
+        # sum admittances rather than nesting parallel(): parallel(ZL, ZC)
+        # divides by zero exactly on the tank resonance
+        Zlc = 1/(1/Z_ele + 1/(s*self.L) + s*self.C)
+        return (Zlc / (Zlc+self.R))
     
 
     def He(self, omega): 
         s = 1j*omega
-        s = 1j*omega
-        Zl = s*self.l
-        ZL = s*self.L
-        Zc = 1/(s*self.c)
-        ZC = 1/(s*self.C)
-        R = self.R
-        r = self.r
-        
-        Z_tank = parallel( R, parallel(ZL, ZC) )
-        Z_ele = r + Zl + Zc
+        Z_tank = 1/(1/self.R + 1/(s*self.L) + s*self.C)
+        Z_ele = self.r + s*self.l + 1/(s*self.c)
         return (Z_tank / (Z_tank+Z_ele))
 
+    def Hamp(self, omega):
+        """
+        Response of the amplifier noise, including the part correlated
+        with the tank response.
+        """
+        return 1 + self.corr_amp*np.exp(1j*self.corr_phase)*self.Hr(omega)
+
+    def gain_tilt(self, omega):
+        return 10**(self.tilt*(omega - self.omega_0)/(2*np.pi*1e6)/10)
+
+    def _combine(self, omega, ele_noise, tank_noise, amp_noise):
+        return self.gain_tilt(omega) * (
+            (abs(self.He(omega))**2 * abs(ele_noise) +
+             abs(self.Hr(omega))**2 * abs(tank_noise)) / self.matching_loss +
+            abs(self.Hamp(omega))**2 * abs(amp_noise))
+
     def __call__(self, freq): 
+        """
+        One noisy realisation of the output PSD [V^2/Hz].
+        """
         tank_noise = self.TankCircuit.get_noise_tank(freq)
         amp_noise = self.TankCircuit.get_noise_amp(freq)
         ele_noise = self.Electron.get_noise(freq)
-        omega = 2*np.pi*freq 
-        return (abs(self.He(omega))**2 * abs(ele_noise) + \
-               abs(self.Hr(omega))**2 * abs(tank_noise)) / self.matching_loss +  \
-               abs(amp_noise) 
+        return self._combine(2*np.pi*freq, ele_noise, tank_noise, amp_noise)
+
+    def psd(self, freq):
+        """
+        The expected (noise-free) output PSD [V^2/Hz]: the same as __call__
+        with every Johnson source at its mean 4 kB T R instead of a random
+        draw, so it can be used as a deterministic fit model.
+        """
+        tank_noise = 4*kB*self.Tr*self.R
+        amp_noise = 4*kB*self.Ta*self.ZL
+        ele_noise = 4*kB*self.Te*self.r
+        return self._combine(2*np.pi*np.asarray(freq, float),
+                             ele_noise, tank_noise, amp_noise)
 
 
 class HotElectronSetup(DetectionSetup):
@@ -824,6 +853,7 @@ class HotElectronSetup(DetectionSetup):
                  devices=[],
                  display_progress=False, 
 		         display_averaging=False,
+                 corr_amp=0, corr_phase=0, tilt_dB_per_MHz=0,
                  name='AnharmonicElectron'):
         
         super().__init__(BW_measurement, Z_measurement, noise_floor, 
@@ -835,7 +865,9 @@ class HotElectronSetup(DetectionSetup):
         self.electron = AnharmonicElectronCoupledTankWithMatch(
                             n, d, Qr, Qe, Z0, 
                             2*np.pi*f0, 2*np.pi*fz_0, matching_loss,
-                            m=m, e=e, Tr=Tr, Te=Te, Ta=Ta, ZL=Z_measurement)
+                            m=m, e=e, Tr=Tr, Te=Te, Ta=Ta, ZL=Z_measurement,
+                            corr_amp=corr_amp, corr_phase=corr_phase,
+                            tilt_dB_per_MHz=tilt_dB_per_MHz)
         self.display_averaging = display_averaging
 
     def __call__(self, freq):
@@ -851,3 +883,237 @@ class HotElectronSetup(DetectionSetup):
             ideal_ps, real_ps = self.measure_spectrum(freq, psd_signal)
             spectrum += dBm_to_W(real_ps) / N_average
         return W_to_dBm(spectrum)
+
+    def expected_spectrum(self, freq):
+        """
+        The expected power spectrum [dBm] in the measurement bandwidth,
+        without the random draws of __call__ (see
+        AnharmonicElectronCoupledTankWithMatch.psd).
+        """
+        psd_signal = self.electron.psd(freq)
+        for device in self.devices:
+            psd_signal = device(freq, psd_signal)
+        return W_to_dBm(psd_signal*self.BW_measurement/self.Z_measurement)
+
+
+########## Hot electron spectrum model and fitting ##########
+# Fixed circuit parameters of the 3-layer trap readout. Anything here can be
+# overridden through the **model_kw of the model / fit functions below.
+HOT_ELECTRON_MODEL_DEFAULTS = dict(f0=175.7e6,       # tank resonance [Hz]
+                                   Cr=2.97e-12,      # tank capacitance [F]
+                                   d=4.8e-3,         # effective distance [m]
+                                   Tr=10,            # tank temperature [K]
+                                   matching_loss=1,  # match loss (linear)
+                                   Z_measurement=50) # load / readout [Ohm]
+
+NOISE_MODEL_PARAMS = ('Ta', 'gain_dB', 'Qr', 'corr_amp', 'corr_phase', 'tilt_dB_per_MHz',
+                      'f0_MHz')
+SIGNAL_MODEL_PARAMS = ('n', 'Te', 'fz_MHz', 'Qe')
+
+NOISE_FIT_P0 = [55, 103, 300, 1, 0, 0, 175.7]
+NOISE_FIT_LO = [1, 1, 100, 0, -np.pi, -0.2, 165.7]
+NOISE_FIT_HI = [1000, 120, 1000, 20, np.pi, 0.2, 185.7]
+SIGNAL_FIT_P0 = [1e4, 300, 175.7, 15]
+SIGNAL_FIT_LO = [1e3, 100, 100, 1]
+SIGNAL_FIT_HI = [1e6, 1000, 300, 1000]
+
+
+def hot_electron_spectrum_dbm(freq, n, Te, fz, Qe, Ta, gain_dB, Qr,
+                              corr_amp=0, corr_phase=0, tilt_dB_per_MHz=0,
+                              f0_MHz=None, rbw=5e3, **model_kw):
+    """
+    Expected power spectrum [dBm per rbw] of n electrons at temperature Te,
+    motional frequency fz [Hz] and quality factor Qe, coupled to the tank
+    and read out through an amplifier of noise temperature Ta and gain gain_dB.
+
+    f0_MHz is the tank resonance [MHz]; None takes model_kw / the default f0.
+    rbw [Hz] is the resolution bandwidth of the measured spectrum, so the
+    model is on the same per-bin power scale as the data. model_kw
+    overrides HOT_ELECTRON_MODEL_DEFAULTS.
+    """
+    p = dict(HOT_ELECTRON_MODEL_DEFAULTS, **model_kw)
+    f0 = p['f0'] if f0_MHz is None else f0_MHz*1e6
+    Z0 = 1/(2*np.pi*f0*p['Cr'])
+    circuit = AnharmonicElectronCoupledTankWithMatch(
+        n, p['d'], Qr, Qe, Z0, 2*np.pi*f0, 2*np.pi*fz, p['matching_loss'],
+        Tr=p['Tr'], Te=Te, Ta=Ta, ZL=p['Z_measurement'],
+        corr_amp=corr_amp, corr_phase=corr_phase, tilt_dB_per_MHz=tilt_dB_per_MHz)
+    psd = circuit.psd(freq) * 10**(gain_dB/10)
+    return W_to_dBm(psd*rbw/p['Z_measurement'])
+
+
+def hot_electron_noise_dbm(freq, Ta, gain_dB, Qr, corr_amp=0, corr_phase=0,
+                           tilt_dB_per_MHz=0, f0_MHz=None, rbw=5e3, **model_kw):
+    """
+    Background (no electron) spectrum [dBm]: the tank Johnson noise and the
+    amplifier noise. The electron is replaced by a single, fully damped
+    (Qe = 1), cold one detuned from the tank, which leaves the circuit unloaded.
+    Parameters are NOISE_MODEL_PARAMS.
+    """
+    return hot_electron_spectrum_dbm(freq, 1, 0.1, 170.7e6, 1, Ta, gain_dB, Qr,
+                                     corr_amp, corr_phase, tilt_dB_per_MHz,
+                                     f0_MHz, rbw=rbw, **model_kw)
+
+
+def hot_electron_signal_dbm(freq, n, Te, fz_MHz, Qe, *noise_params, rbw=5e3,
+                            **model_kw):
+    """
+    Spectrum [dBm] with electrons loaded. The fit parameters are
+    SIGNAL_MODEL_PARAMS (note fz in MHz); noise_params are the
+    NOISE_MODEL_PARAMS from a background fit, held fixed.
+    """
+    return hot_electron_spectrum_dbm(freq, n, Te, fz_MHz*1e6, Qe, *noise_params,
+                                     rbw=rbw, **model_kw)
+
+
+def fit_db(model, freq, P, p0, lo, hi, model_in_db=True, data_in_db=True,
+           n_restarts=0, seed=0):
+    """
+    Least-squares fit of a spectrum in dB.
+
+    n_restarts > 0 first runs a global differential-evolution search over the
+    bounds (that many generations) and starts curve_fit from its result.
+
+    Returns
+    -------
+    popt, perr, pcov, rms
+        rms is the residual rms in dB.
+    """
+    from scipy.optimize import curve_fit, differential_evolution
+    freq = np.asarray(freq, float)
+    y = np.asarray(P, float)
+    if not data_in_db:
+        y = 10*np.log10(y)
+    good = np.isfinite(y)
+    freq, y = freq[good], y[good]
+
+    p0 = np.asarray(p0, float)
+    lo = np.broadcast_to(np.asarray(lo, float), p0.shape).copy()
+    hi = np.broadcast_to(np.asarray(hi, float), p0.shape).copy()
+
+    def f_db(x, *p):
+        m = np.asarray(model(x, *p), float)
+        if not model_in_db:
+            m = 10*np.log10(np.where(np.isfinite(m) & (m > 0), m, 1e-300))
+        return np.where(np.isfinite(m), m, 1e3)
+
+    def cost(p):
+        return np.sum((f_db(freq, *p) - y)**2)
+
+    if n_restarts:
+        p0 = differential_evolution(cost, list(zip(lo, hi)), seed=seed,
+                                    maxiter=n_restarts, polish=False,
+                                    tol=1e-8).x
+
+    popt, pcov = curve_fit(f_db, freq, y, p0=p0, bounds=(lo, hi),
+                           x_scale='jac', method='trf', maxfev=200000)
+    resid = f_db(freq, *popt) - y
+    s2 = np.sum(resid**2) / (len(y) - len(popt))
+    return popt, np.sqrt(np.diag(pcov)), pcov, np.sqrt(s2)
+
+
+def _fit_result(names, popt, perr, pcov, rms, lo, hi, bound_tol=1e-3,
+                is_log=None):
+    lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+    if is_log is not None and np.any(is_log):
+        # a parameter fitted as log10: "on a bound" within bound_tol of the
+        # bound range IN DECADES, not in linear units, where a 1e3..1e10 range
+        # would make anything below 1e7 count as sitting on its lower bound
+        lg = np.asarray(is_log, bool)
+        u = np.where(lg, np.log10(np.maximum(popt, 1e-300)), popt)
+        ulo = np.where(lg, np.log10(lo), lo)
+        uhi = np.where(lg, np.log10(hi), hi)
+        tol = bound_tol*(uhi - ulo)
+        at = (u <= ulo + tol) | (u >= uhi - tol)
+        return {'names': tuple(names), 'popt': popt, 'perr': perr,
+                'pcov': pcov, 'rms': rms,
+                'params': dict(zip(names, popt)),
+                'errors': dict(zip(names, perr)), 'at_bound': at}
+    tol = bound_tol*(hi - lo)
+    return {'names': tuple(names), 'popt': popt, 'perr': perr, 'pcov': pcov,
+            'rms': rms,
+            'params': dict(zip(names, popt)), 'errors': dict(zip(names, perr)),
+            # a parameter pinned at a bound has a meaningless error bar
+            'at_bound': (popt <= lo + tol) | (popt >= hi - tol)}
+
+
+def fit_noise_spectrum(freq, P_dbm, rbw, p0=None, lo=None, hi=None,
+                       n_restarts=200, **model_kw):
+    """
+    Fit a background spectrum [dBm] with hot_electron_noise_dbm.
+
+    Returns a dict with 'popt', 'perr', 'pcov', 'rms' [dB], 'names'
+    (NOISE_MODEL_PARAMS), 'params'/'errors' by name and 'at_bound'.
+    """
+    p0 = NOISE_FIT_P0 if p0 is None else p0
+    lo = NOISE_FIT_LO if lo is None else lo
+    hi = NOISE_FIT_HI if hi is None else hi
+    model = lambda f, *p: hot_electron_noise_dbm(f, *p, rbw=rbw, **model_kw)
+    res = fit_db(model, freq, P_dbm, p0, lo, hi, n_restarts=n_restarts)
+    return _fit_result(NOISE_MODEL_PARAMS, *res, lo, hi)
+
+
+def fit_signal_spectrum(freq, P_dbm, noise_params, rbw, p0=None, lo=None,
+                        hi=None, n_restarts=200, fixed=None, **model_kw):
+    """
+    Fit an electron spectrum [dBm] with hot_electron_signal_dbm, holding the
+    background parameters noise_params (from fit_noise_spectrum) fixed.
+
+    fixed : dict, optional
+        Signal parameters held at a given value instead of fitted, by name,
+        e.g. {'Te': 1000} or {'n': 2e5}. n and Te are nearly degenerate (the
+        excess power goes roughly as n*Te), so fixing one of them is often
+        what makes the other meaningful.
+
+    n, Te and Qe are searched and fitted as log10 of the value: their
+    bounds span decades, and a uniform search over [1e3, 1e7] puts 90 % of its
+    trial points in the top decade, so the global search would rarely look at
+    small n at all. Values, errors (propagated, sigma_x = x ln10 sigma_log)
+    and the covariance are returned in linear units.
+
+    Returns the same dict as fit_noise_spectrum, with SIGNAL_MODEL_PARAMS
+    (n, Te [K], fz_MHz, Qe), always all four: a fixed one has its value in
+    popt, a zero error, and at_bound False.
+    """
+    p0 = np.array(SIGNAL_FIT_P0 if p0 is None else p0, float)
+    lo = np.array(SIGNAL_FIT_LO if lo is None else lo, float)
+    hi = np.array(SIGNAL_FIT_HI if hi is None else hi, float)
+    fixed = dict(fixed or {})
+    unknown = set(fixed) - set(SIGNAL_MODEL_PARAMS)
+    if unknown:
+        raise ValueError(f"cannot fix {sorted(unknown)}: the signal "
+                         f"parameters are {SIGNAL_MODEL_PARAMS}")
+    free = [i for i, k in enumerate(SIGNAL_MODEL_PARAMS) if k not in fixed]
+    full = p0.copy()
+    for i, k in enumerate(SIGNAL_MODEL_PARAMS):
+        if k in fixed:
+            full[i] = float(fixed[k])
+    noise_params = tuple(noise_params)
+
+    # fit coordinates: log10 for the scale parameters (n, Te, Qe), linear fz
+    is_log = np.array([k in ('n', 'Te', 'Qe') for k in SIGNAL_MODEL_PARAMS])
+    if np.any(lo[is_log] <= 0):
+        raise ValueError("the lower bounds of n, Te and Qe must be > 0")
+    to_u = lambda x, sel: np.where(is_log[sel], np.log10(x), x)
+    from_u = lambda u, sel: np.where(is_log[sel], 10.0**u, u)
+
+    def model(f, *u):
+        x = full.copy()
+        x[free] = from_u(np.asarray(u), free)
+        return hot_electron_signal_dbm(f, *x, *noise_params, rbw=rbw,
+                                       **model_kw)
+
+    u0 = to_u(np.clip(p0[free], lo[free], hi[free]), free)
+    uopt, uerr, ucov, rms = fit_db(model, freq, P_dbm, u0, to_u(lo[free], free),
+                                   to_u(hi[free], free), n_restarts=n_restarts)
+    xopt = from_u(uopt, free)
+    jac = np.where(is_log[free], xopt*np.log(10), 1.0)   # dx/du
+    popt, perr = full.copy(), np.zeros(len(full))
+    pcov = np.zeros((len(full), len(full)))
+    popt[free], perr[free] = xopt, np.abs(jac)*uerr
+    pcov[np.ix_(free, free)] = ucov*np.outer(jac, jac)
+    res = _fit_result(SIGNAL_MODEL_PARAMS, popt, perr, pcov, rms, lo, hi,
+                      is_log=is_log)
+    res['at_bound'][[i for i in range(len(full)) if i not in free]] = False
+    res['fixed'] = fixed
+    return res
