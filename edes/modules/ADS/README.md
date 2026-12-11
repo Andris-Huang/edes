@@ -10,6 +10,8 @@ Everything goes over ssh/scp. Nothing is installed on the Windows side, and no A
 | `remote.py` | Linux | `check`: finds the ADS install, its Python, the license file and its expiry date. `run`: uploads a netlist, simulates it and copies the results back. |
 | `ds2csv.py` | Windows, under ADS's own Python | Starts the simulator through `keysight.edatoolbox`, then writes one CSV per data block. |
 | `hemt_amp.py` | Linux | Netlist of the 175 MHz HEMT amplifier, a selftest, and a comparison with the Python board model. |
+| `de_cells.py` | Windows, under ADS's own Python | Builds schematic cells (and symbols) in an ADS workspace from a JSON spec, through `keysight.ads.de`, drawn with real orthogonal wires from a hand layout (connectivity checked against the intended nets before saving), and writes their netlists. |
+| `hemt_cells.py` | Linux | Spec of the HEMT / LNA cells in `D:\electron_circuits_lib` → `detection_circuits`; `build` (re)creates them and fetches the netlists. |
 
 ## One-time setup (done 2026-12-06)
 
@@ -88,13 +90,31 @@ f, S_ads, S_py = H.sim(itg=1e-3, p={'C_g': 0.8e-12})
 - The HEMT is small-signal only (g_m, g_ds, C_gs, C_gd, C_ds, R_i) and has no channel noise. A noise figure
   from ADS therefore counts only the passive losses.
 
+## Cells in electron_circuits_lib (2026-12-09)
+
+`python -m edes.modules.ADS.hemt_cells build` (re)creates these cells in `D:\electron_circuits_lib`, library `detection_circuits`
+(only the cells it owns; `--scratch` builds in a throw-away workspace instead, netlists to `ads/scratch/`).
+Schematics are drawn left to right like the board (input, gate, HEMT, output; gate bias row on top, drain feed up to VDD),
+with real wires; the HEMT symbol is a FET (G, D, S), the LNA symbol an amplifier triangle (IN, OUT, VG and VDD on top):
+
+| Cell | What |
+|---|---|
+| `HEMT_FHX13LG` (+ symbol) | Angelov_Model (DC fit to the 12/04 RT IV) + GaAsFET; pins D, G, S |
+| `tb_HEMT_FHX13LG_transfer`, `tb_HEMT_FHX13LG_output` | DC sweeps of the HEMT |
+| `LNA_175MHz_board` (+ symbol) | the 175 MHz board as of 12/07; VAR1 inside: `QL` (inductor Q), `Cpar` (extra gate-node C), calibrated to the measured S21 (8.35, 1.955 pF); nominal = 40, 0 |
+| `tb_LNA_175MHz_board` | S-params 150-200 MHz + DC op point; bias in VAR1 (VGS, VDD) |
+
+Fit, simulations and figures: `/home/electron/data/HEMT_ADS_12092026/` (`fit_angelov.py`, `sim_compare.py`).
+The ADS GUI must reload the library (or reopen the workspace) to show cells built from outside, and a cell that is open
+in the GUI is locked: close it before `build`.
+
+Headless wiring (keysight.ads.de): `add_wire` alone does NOT connect anything. ADS extracts wire connectivity only when
+a wire label is added (it then re-extracts the whole design and replaces the wire objects, so old wire handles die).
+`de_cells.py` therefore draws all plain wires first and labelled ones last; a cell without visible labels gets a hidden
+one. Wires only connect at end points, so polylines are split at every junction.
+
 ## Known issues
 
-- **License expired, 2026-12-06.** The license file is
-  `C:\Program Files\Keysight\22226046_20251023191738.lic`. It is node-locked, bundle `b_pwap_inclusive`,
-  served by `agileesofd`, and every feature in it expired on 23-oct-2026. No license server is running.
-  - Every simulation fails with "An appropriate license for linear features is not available".
-  - To fix it, install a renewed license with Keysight License Manager on electron-windows, or point
-    `KEYSIGHTD_LICENSE_FILE` at a `port@host` license server.
+- **License renewed 2026-12-08** (`C:\Program Files\Keysight\27410194_20261208145229.lic`, expires 08-dec-2027, agileesofd/lmgrd running).
 - **Do not start `hpeesofsim.exe` by hand.** It exits with 0xC0000135 (DLL not found) unless `tools\python`
   is on PATH. `ds2csv.py` launches it through `keysight.edatoolbox`, which sets up the environment.
